@@ -1,0 +1,1595 @@
+
+<!DOCTYPE html>
+<html>
+	<head>
+		<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+		<title>sdb: Go Coverage Report</title>
+		<style>
+			body {
+				background: black;
+				color: rgb(80, 80, 80);
+			}
+			body, pre, #legend span {
+				font-family: Menlo, monospace;
+				font-weight: bold;
+			}
+			#topbar {
+				background: black;
+				position: fixed;
+				top: 0; left: 0; right: 0;
+				height: 42px;
+				border-bottom: 1px solid rgb(80, 80, 80);
+			}
+			#content {
+				margin-top: 50px;
+			}
+			#nav, #legend {
+				float: left;
+				margin-left: 10px;
+			}
+			#legend {
+				margin-top: 12px;
+			}
+			#nav {
+				margin-top: 10px;
+			}
+			#legend span {
+				margin: 0 5px;
+			}
+			.cov0 { color: rgb(192, 0, 0) }
+.cov1 { color: rgb(128, 128, 128) }
+.cov2 { color: rgb(116, 140, 131) }
+.cov3 { color: rgb(104, 152, 134) }
+.cov4 { color: rgb(92, 164, 137) }
+.cov5 { color: rgb(80, 176, 140) }
+.cov6 { color: rgb(68, 188, 143) }
+.cov7 { color: rgb(56, 200, 146) }
+.cov8 { color: rgb(44, 212, 149) }
+.cov9 { color: rgb(32, 224, 152) }
+.cov10 { color: rgb(20, 236, 155) }
+
+		</style>
+	</head>
+	<body>
+		<div id="topbar">
+			<div id="nav">
+				<select id="files">
+				
+				<option value="file0">github.com/lucmq/go-shelve/sdb/db.go (96.4%)</option>
+				
+				<option value="file1">github.com/lucmq/go-shelve/sdb/fs.go (92.5%)</option>
+				
+				<option value="file2">github.com/lucmq/go-shelve/sdb/init.go (92.3%)</option>
+				
+				<option value="file3">github.com/lucmq/go-shelve/sdb/internal/cache.go (100.0%)</option>
+				
+				<option value="file4">github.com/lucmq/go-shelve/sdb/metadata.go (86.4%)</option>
+				
+				<option value="file5">github.com/lucmq/go-shelve/sdb/option.go (100.0%)</option>
+				
+				<option value="file6">github.com/lucmq/go-shelve/sdb/recover.go (81.8%)</option>
+				
+				<option value="file7">github.com/lucmq/go-shelve/shelve/codec.go (100.0%)</option>
+				
+				<option value="file8">github.com/lucmq/go-shelve/shelve/shelf.go (100.0%)</option>
+				
+				</select>
+			</div>
+			<div id="legend">
+				<span>not tracked</span>
+			
+				<span class="cov0">not covered</span>
+				<span class="cov8">covered</span>
+			
+			</div>
+		</div>
+		<div id="content">
+		
+		<pre class="file" id="file0" style="display: none">// Package sdb offers a simple key-value database that can be utilized with the
+// go-shelve project.
+//
+// It should be suitable for a wide range of applications, but the driver
+// directory (go-shelve/driver) provides additional options for configuring the
+// Shelf with other supported databases from the Go ecosystem.
+//
+// # DB Records
+//
+// In sdb, each database record is represented by a distinct file stored in a
+// bucket, which is a corresponding filesystem directory. The number of
+// documents stored in each bucket is unlimited, and modern filesystems should
+// be able to handle large buckets without significantly affecting performance.
+//
+// Each file record's name is "base32hex" encoding of the key, which preserves
+// lexical sort order [1]. Keys are limited to 128 characters. The record file
+// is stored as binary data. With this design, Users do not need to worry about
+// hitting the maximum filename length or storing keys with forbidden
+// characters.
+//
+// # Cache
+//
+// The sdb database uses a memory-based cache to speed up operations. By
+// default, the cache size is unlimited, but it can be configured to a fixed
+// size or disabled altogether.
+//
+// The cache's design, albeit simple, can enhance the performance of "DB.Get"
+// and "DB.Items" to more than 1 million reads per second on standard hardware.
+//
+// # Atomicity
+//
+// New records are written atomically to the key-value store. With a
+// file-per-record design, sdb achieves this by using atomic file writes, which
+// consist of creating a temporary file and then renaming it [2].
+//
+// This ensures that the database's methods are always performed with one
+// atomic operation, significantly simplifying the recovery process.
+//
+// Currently, the only data that can become inconsistent is the count of stored
+// records, but if this happens, it is detected and corrected at the DB
+// initialization.
+//
+// As an optimization, records might be written directly without needing a
+// temporary file if the data fits in a single sector since a single-sector
+// write can be assumed to be atomic on some systems [3] [4].
+//
+// # Durability
+//
+// By default, sdb leverages the filesystem cache to speed up the database
+// writes. This is generally suitable for most applications for which sdb is
+// intended, as modern hardware can offer sufficient protection against
+// crashes and ensure durability.
+//
+// For the highest level of durability, the WithSynchronousWrites option makes
+// the database synchronize data to persistent storage on each write.
+//
+// # Notes
+//
+// [1] https://datatracker.ietf.org/doc/html/rfc4648#section-7
+//
+// [2] On Windows, additional configuration is involved.
+//
+// [3] https://stackoverflow.com/questions/2009063/are-disk-sector-writes-atomic
+//
+// [4] https://web.cs.ucla.edu/classes/spring07/cs111-2/scribe/lecture14.html
+package sdb
+
+import (
+        "encoding/base32"
+        "errors"
+        "fmt"
+        "os"
+        "path/filepath"
+        "sync"
+        "time"
+
+        "github.com/lucmq/go-shelve/sdb/internal"
+)
+
+const (
+        // DefaultCacheSize is the default size of the cache used to speed up the
+        // database operations. A value of -1 represents an unlimited cache.
+        DefaultCacheSize = -1
+
+        // MaxKeyLength is the maximum size of a key.
+        MaxKeyLength = 128
+
+        // metadataSyncInterval is the interval at which the metadata is synced to
+        // disk.
+        metadataSyncInterval = 1 * time.Minute
+)
+
+const (
+        dataDirectory     = "data"
+        metadataDirectory = "meta"
+)
+
+const version = 1
+
+var (
+        // ErrKeyTooLarge is returned when a key exceeds the maximum length.
+        ErrKeyTooLarge = errors.New("key exceeds maximum length")
+)
+
+// Yield is a function called when iterating over key-value pairs in the
+// database. If Yield returns false or an error, the iteration stops.
+type Yield = func(key, value []byte) (bool, error)
+
+// DB represents a database, which is created with the Open function.
+//
+// Client applications must call DB.Close() when done with the database.
+//
+// A DB is safe for concurrent use by multiple goroutines.
+type DB struct {
+        mu         sync.RWMutex
+        path       string
+        metadata   metadata
+        cache      internal.Cache[cacheEntry]
+        syncWrites bool
+}
+
+// cacheEntry represents an entry in the cache.
+type cacheEntry = []byte
+
+// Open opens the database at the given path. If the path does not exist, it is
+// created.
+//
+// Client applications must call DB.Close() when done with the database.
+func Open(path string, options ...Option) (*DB, error) <span class="cov8" title="1">{
+        db := DB{
+                path:       path,
+                metadata:   makeMetadata(),
+                cache:      internal.NewCache[cacheEntry](-1),
+                syncWrites: false,
+        }
+
+        // Apply options
+        for _, option := range options </span><span class="cov8" title="1">{
+                option(&amp;db)
+        }</span>
+
+        <span class="cov8" title="1">err := initializeDatabase(&amp;db)
+        if err != nil </span><span class="cov8" title="1">{
+                return nil, fmt.Errorf("initialize database: %w", err)
+        }</span>
+        <span class="cov8" title="1">go syncMetadata(&amp;db)
+
+        return &amp;db, nil</span>
+}
+
+// Close synchronizes and closes the database.
+func (db *DB) Close() error <span class="cov8" title="1">{
+        return db.Sync()
+}</span>
+
+// Len returns the number of items in the database. If an error occurs, it
+// returns -1.
+func (db *DB) Len() int64 <span class="cov8" title="1">{
+        return int64(db.metadata.TotalEntries)
+}</span>
+
+// Sync synchronizes the database to persistent storage.
+func (db *DB) Sync() error <span class="cov8" title="1">{
+        db.mu.Lock()
+        defer db.mu.Unlock()
+
+        // Mark as consistent
+        db.metadata.Checkpoint = db.metadata.Generation
+
+        return db.metadata.Save(db.path)
+}</span>
+
+// Has reports whether a key exists in the database.
+func (db *DB) Has(key []byte) (bool, error) <span class="cov8" title="1">{
+        db.mu.RLock()
+        defer db.mu.RUnlock()
+
+        _, ok := db.cache.Get(string(key))
+        if ok </span><span class="cov8" title="1">{
+                return true, nil
+        }</span>
+
+        <span class="cov8" title="1">_, err := os.Stat(keyPath(db, key))
+        if err != nil &amp;&amp; !os.IsNotExist(err) </span><span class="cov8" title="1">{
+                return false, fmt.Errorf("stat: %w", err)
+        }</span>
+
+        <span class="cov8" title="1">return !os.IsNotExist(err), nil</span>
+}
+
+// Get retrieves the value associated with a key from the database. If the key
+// is not found, it returns nil.
+func (db *DB) Get(key []byte) ([]byte, error) <span class="cov8" title="1">{
+        db.mu.RLock()
+        defer db.mu.RUnlock()
+
+        v, ok := db.cache.Get(string(key))
+        if ok </span><span class="cov8" title="1">{
+                return v, nil
+        }</span>
+
+        <span class="cov8" title="1">value, err := os.ReadFile(keyPath(db, key))
+        if err != nil &amp;&amp; !os.IsNotExist(err) </span><span class="cov8" title="1">{
+                return nil, fmt.Errorf("read file: %w", err)
+        }</span>
+        <span class="cov8" title="1">if os.IsNotExist(err) </span><span class="cov8" title="1">{
+                return nil, nil
+        }</span>
+
+        <span class="cov8" title="1">return value, err</span>
+}
+
+// Put adds a key-value pair to the database. If the key already exists, it
+// overwrites the existing value.
+//
+// It returns an error if the key is greater than [MaxKeyLength].
+func (db *DB) Put(key, value []byte) error <span class="cov8" title="1">{
+        if err := prepareForMutation(db); err != nil </span><span class="cov0" title="0">{
+                return fmt.Errorf("prepare for mutation: %w", err)
+        }</span>
+        <span class="cov8" title="1">if len(key) &gt; MaxKeyLength </span><span class="cov8" title="1">{
+                return ErrKeyTooLarge
+        }</span>
+        <span class="cov8" title="1">db.mu.Lock()
+        defer db.mu.Unlock()
+
+        updated, err := putPath(db, keyPath(db, key), value)
+        if err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("put path: %w", err)
+        }</span>
+
+        <span class="cov8" title="1">if !updated </span><span class="cov8" title="1">{
+                db.metadata.TotalEntries++
+        }</span>
+        <span class="cov8" title="1">db.metadata.Generation++
+
+        // Cache aside
+        db.cache.Put(string(key), value)
+        return nil</span>
+}
+
+func putPath(db *DB, path string, value []byte) (updated bool, err error) <span class="cov8" title="1">{
+        _, err = os.Stat(path)
+        if err != nil &amp;&amp; !os.IsNotExist(err) </span><span class="cov8" title="1">{
+                return false, fmt.Errorf("stat: %w", err)
+        }</span>
+        <span class="cov8" title="1">if err == nil </span><span class="cov8" title="1">{
+                updated = true
+        }</span>
+
+        <span class="cov8" title="1">writer := newAtomicWriter(db.syncWrites)
+        err = writer.WriteFile(path, value, !updated)
+        return updated, err</span>
+}
+
+// Delete removes a key-value pair from the database.
+func (db *DB) Delete(key []byte) error <span class="cov8" title="1">{
+        if err := prepareForMutation(db); err != nil </span><span class="cov0" title="0">{
+                return fmt.Errorf("prepare for mutation: %w", err)
+        }</span>
+        <span class="cov8" title="1">db.mu.Lock()
+        defer db.mu.Unlock()
+
+        var deleted bool
+        err := os.Remove(keyPath(db, key))
+        if err != nil &amp;&amp; !os.IsNotExist(err) </span><span class="cov8" title="1">{
+                return fmt.Errorf("remove: %w", err)
+        }</span>
+        <span class="cov8" title="1">if err == nil </span><span class="cov8" title="1">{
+                deleted = true
+        }</span>
+
+        <span class="cov8" title="1">if deleted </span><span class="cov8" title="1">{
+                db.metadata.TotalEntries--
+        }</span>
+        <span class="cov8" title="1">db.metadata.Generation++
+
+        db.cache.Delete(string(key))
+        return nil</span>
+}
+
+// Items iterates over key-value pairs in the database, calling fn(k, v)
+// for each pair in the sequence. The iteration stops early if the function
+// fn returns false.
+//
+// The start and order parameters exist for compatibility with the shelve.DB
+// interface and are not currently used.
+//
+// The operation will acquire a read lock everytime a database record is read
+// and will hold for the duration of the fn callback. Implementations that need
+// to quickly release the lock, should copy the key-value pair and return as
+// soon as possible from the callback.
+func (db *DB) Items(start []byte, order int, fn Yield) error <span class="cov8" title="1">{
+        _, _ = start, order
+        root := filepath.Join(db.path, dataDirectory)
+        _, err := items(db, root, fn)
+        if err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("walk data directory: %w", err)
+        }</span>
+        <span class="cov8" title="1">return nil</span>
+}
+
+func items(
+        db *DB,
+        root string,
+        fn func(key, value []byte) (bool, error),
+) (
+        count int,
+        err error,
+) <span class="cov8" title="1">{
+        err = readDir(root, func(name string) (bool, error) </span><span class="cov8" title="1">{
+                path := filepath.Join(root, name)
+                count++
+                return handlePathWithLock(db, path, fn)
+        }</span>)
+        <span class="cov8" title="1">return count, err</span>
+}
+
+func handlePathWithLock(
+        db *DB,
+        path string,
+        fn func(key, value []byte) (bool, error),
+) (bool, error) <span class="cov8" title="1">{
+        db.mu.RLock()
+        defer db.mu.RUnlock()
+
+        // Note: Hold the lock while the callback fn is being executed. Do not
+        // assume we can release it earlier (after the record read).
+
+        key, err := parseKey(path)
+        if err != nil </span><span class="cov8" title="1">{
+                return false, fmt.Errorf("parse key: %w", err)
+        }</span>
+
+        // Use the cache (but do not cache aside while iterating)
+        <span class="cov8" title="1">value, ok := db.cache.Get(string(key))
+        if ok </span><span class="cov8" title="1">{
+                return fn(key, value)
+        }</span>
+
+        // Read from the disk
+        <span class="cov8" title="1">v, err := os.ReadFile(path)
+        if errors.Is(err, os.ErrNotExist) </span><span class="cov0" title="0">{
+                // Deleted while iterating? Ignore.
+                return true, nil
+        }</span>
+        <span class="cov8" title="1">if err != nil </span><span class="cov8" title="1">{
+                return false, fmt.Errorf("read key-value: %w", err)
+        }</span>
+
+        <span class="cov8" title="1">return fn(key, v)</span>
+}
+
+// Helpers
+
+func keyPath(db *DB, key []byte) string <span class="cov8" title="1">{
+        base := base32.HexEncoding.EncodeToString(key)
+        return filepath.Join(db.path, dataDirectory, base)
+}</span>
+
+func parseKey(path string) ([]byte, error) <span class="cov8" title="1">{
+        base := filepath.Base(path)
+        return base32.HexEncoding.DecodeString(base)
+}</span>
+
+// prepareForMutation ensures we have enough information saved in persistent
+// storage to be able to recover the database in the event of an error.
+//
+// Before each mutation, we compare the database generation value with the
+// checkpoint. If they are equal, we increase generation and sync the metadata.
+// Different values for generation and checkpoint indicates that the database
+// has pending state to be synced to persistent storage.
+//
+// The I/O done by this function should be amortized between many mutations.
+func prepareForMutation(db *DB) error <span class="cov8" title="1">{
+        ok := db.mu.TryLock()
+        defer db.mu.Unlock()
+
+        if !ok </span><span class="cov0" title="0">{
+                return nil
+        }</span>
+        <span class="cov8" title="1">if db.metadata.Generation != db.metadata.Checkpoint </span><span class="cov8" title="1">{
+                // Already drifted
+                return nil
+        }</span>
+
+        // Mark as loaded
+        <span class="cov8" title="1">db.metadata.Generation = db.metadata.Checkpoint + 1
+
+        // Sync the metadata
+        return db.metadata.Save(db.path)</span>
+}
+
+// syncMetadata periodically syncs the metadata to persistent storage.
+func syncMetadata(d *DB) <span class="cov8" title="1">{
+        // Note: This is only done to decrease the chance of a recovery triggered
+        // in the initialization due to a user forgetting to call DB.Close() or a
+        // system crash. The database doesn't really depend on this mechanism and
+        // errors here can be ignored.
+        for </span><span class="cov8" title="1">{
+                time.Sleep(metadataSyncInterval)
+                _ = d.Sync()
+        }</span>
+}
+</pre>
+		
+		<pre class="file" id="file1" style="display: none">package sdb
+
+import (
+        "errors"
+        "fmt"
+        "io"
+        "math/rand/v2"
+        "os"
+        "path/filepath"
+        "runtime"
+        "time"
+)
+
+var (
+        defaultDiskSectorSize = 4096
+        defaultPermissions    = os.FileMode(0600)
+        defaultDirPermissions = os.FileMode(0700)
+)
+
+// The main object of atomicWrite is to protect against incomplete writes.
+// When used together with O_SYNC, atomicWrite also provides some additional
+// durability guarantees.
+type atomicWriter struct {
+        syncWrites     bool
+        diskSectorSize int
+        perm           os.FileMode
+}
+
+func newAtomicWriter(syncWrites bool) *atomicWriter <span class="cov8" title="1">{
+        // Note: If we decide to ask the host system for the disk sector size,
+        // we can use the go `init` function for that and keep this constructor
+        // cleaner, without the need to return an error and also, without the
+        // need to query the os multiple times.
+        diskSectorSize := defaultDiskSectorSize
+        return &amp;atomicWriter{
+                syncWrites:     syncWrites,
+                diskSectorSize: diskSectorSize,
+                perm:           defaultPermissions,
+        }
+}</span>
+
+func (w *atomicWriter) flag(excl bool) int <span class="cov8" title="1">{
+        flag := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+        if w.syncWrites </span><span class="cov8" title="1">{
+                flag |= os.O_SYNC
+        }</span>
+        <span class="cov8" title="1">if excl </span><span class="cov8" title="1">{
+                flag |= os.O_EXCL
+        }</span>
+        <span class="cov8" title="1">return flag</span>
+}
+
+func (w *atomicWriter) WriteFile(path string, data []byte, excl bool) error <span class="cov8" title="1">{
+        var err error
+        defer func() </span><span class="cov8" title="1">{
+                // Sync the parent directory for more durability guarantees. See:
+                // - https://lwn.net/Articles/457667/#:~:text=When%20should%20you%20Fsync
+                if err == nil &amp;&amp; w.syncWrites </span><span class="cov8" title="1">{
+                        _ = syncFile(filepath.Dir(path))
+                }</span>
+        }()
+
+        <span class="cov8" title="1">if runtime.GOOS == "linux" &amp;&amp; len(data) &lt;= w.diskSectorSize </span><span class="cov8" title="1">{
+                // Optimization: Write directly if the data fits in a single sector,
+                // since a single-sector write can be assumed to be atomic. See:
+                //
+                // - https://stackoverflow.com/questions/2009063/are-disk-sector-writes-atomic
+                // - https://web.cs.ucla.edu/classes/spring07/cs111-2/scribe/lecture14.html
+                //
+                // This optimization assumes that the host supports atomic writes to a
+                // disk sector.
+                return w._writeFile(path, data, excl)
+        }</span>
+
+        <span class="cov8" title="1">tmpPath := makeTempPath(path)
+
+        // w.writeFile will sync, if configured to do so.
+        err = w._writeFile(tmpPath, data, excl)
+        if err != nil </span><span class="cov0" title="0">{
+                return fmt.Errorf("write: %w", err)
+        }</span>
+
+        <span class="cov8" title="1">return renameFile(tmpPath, path)</span>
+}
+
+// renameFile atomically replaces the destination file or directory with the
+// source. It is guaranteed to either replace the target file entirely, or not
+// change either file.
+func renameFile(oldpath, newpath string) error <span class="cov8" title="1">{
+        return os.Rename(oldpath, newpath)
+}</span>
+
+// writeFile writes data to the named file, creating it if necessary.
+// If the file does not exist, WriteFile creates it with permissions perm (before umask);
+// otherwise writeFile truncates it before writing, without changing permissions.
+// Since writeFile requires multiple system calls to complete, a failure mid-operation
+// can leave the file in a partially written state.
+func (w *atomicWriter) _writeFile(name string, data []byte, excl bool) error <span class="cov8" title="1">{
+        // Adapted from `os.WriteFile()`
+        f, err := os.OpenFile(name, w.flag(excl), w.perm)
+        if err != nil </span><span class="cov8" title="1">{
+                return err
+        }</span>
+        <span class="cov8" title="1">_, err = f.Write(data)
+        if err1 := f.Close(); err1 != nil &amp;&amp; err == nil </span><span class="cov0" title="0">{
+                err = err1
+        }</span>
+        <span class="cov8" title="1">return err</span>
+}
+
+func mkdirs(paths []string, perm os.FileMode) error <span class="cov8" title="1">{
+        for _, path := range paths </span><span class="cov8" title="1">{
+                if err := os.MkdirAll(path, perm); err != nil </span><span class="cov8" title="1">{
+                        return fmt.Errorf("MkdirAll: %w", err)
+                }</span>
+        }
+        <span class="cov8" title="1">return nil</span>
+}
+
+func countFiles(path string) (uint64, error) <span class="cov8" title="1">{
+        var count uint64
+        err := readDir(path, func(name string) (bool, error) </span><span class="cov8" title="1">{
+                count++
+                return true, nil
+        }</span>)
+        <span class="cov8" title="1">return count, err</span>
+}
+
+func readDir(path string, fn func(name string) (bool, error)) (err error) <span class="cov8" title="1">{
+        var f *os.File
+        f, err = os.Open(path)
+        if err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("open: %w", err)
+        }</span>
+        <span class="cov8" title="1">defer func() </span><span class="cov8" title="1">{
+                // Safely close the file and assign to the return value
+                if err1 := f.Close(); err1 != nil &amp;&amp; err == nil </span><span class="cov0" title="0">{
+                        err = err1
+                }</span>
+        }()
+        <span class="cov8" title="1">for </span><span class="cov8" title="1">{
+                var names []string
+                batchSize := 256
+                names, err = f.Readdirnames(batchSize)
+                if err != nil </span><span class="cov8" title="1">{
+                        // EOF or unreadable dir
+                        if errors.Is(err, io.EOF) </span><span class="cov8" title="1">{
+                                err = nil
+                        }</span>
+                        <span class="cov8" title="1">return err</span>
+                }
+                <span class="cov8" title="1">for _, name := range names </span><span class="cov8" title="1">{
+                        ok, err := fn(name)
+                        if err != nil </span><span class="cov8" title="1">{
+                                return fmt.Errorf("fn: %w", err)
+                        }</span>
+                        <span class="cov8" title="1">if !ok </span><span class="cov8" title="1">{
+                                // Stop Iteration
+                                return nil
+                        }</span>
+                }
+        }
+}
+
+// Helpers
+
+func makeTempPath(path string) string <span class="cov8" title="1">{
+        tmpBase := fmt.Sprintf(
+                "%s-%d-%d",
+                filepath.Base(path),
+                rand.Uint32(),
+                time.Now().UnixNano(),
+        )
+        tmpPath := filepath.Join(os.TempDir(), tmpBase)
+        return tmpPath
+}</span>
+
+func syncFile(path string) error <span class="cov8" title="1">{
+        f, err := os.Open(path)
+        if err != nil </span><span class="cov0" title="0">{
+                return fmt.Errorf("open: %w", err)
+        }</span>
+        <span class="cov8" title="1">err = f.Sync()
+        if err1 := f.Close(); err1 != nil &amp;&amp; err == nil </span><span class="cov0" title="0">{
+                err = err1
+        }</span>
+        <span class="cov8" title="1">return err</span>
+}
+</pre>
+		
+		<pre class="file" id="file2" style="display: none">package sdb
+
+import (
+        "fmt"
+        "os"
+        "path/filepath"
+)
+
+func initializeDatabase(db *DB) error <span class="cov8" title="1">{
+        // Check if the database already exists
+        fi, err := os.Stat(db.path)
+        if err != nil &amp;&amp; !os.IsNotExist(err) </span><span class="cov0" title="0">{
+                return fmt.Errorf("stat path: %w", err)
+        }</span>
+
+        <span class="cov8" title="1">if os.IsNotExist(err) </span><span class="cov8" title="1">{
+                return createDatabaseStorage(db)
+        }</span> else<span class="cov8" title="1"> {
+                // Check permissions
+                if !fi.IsDir() </span><span class="cov8" title="1">{
+                        return fmt.Errorf("path is not a directory")
+                }</span> else<span class="cov8" title="1"> if fi.Mode().Perm()&amp;0700 != 0700 </span><span class="cov8" title="1">{
+                        return fmt.Errorf("path permissions are not 0700")
+                }</span>
+        }
+
+        // Load the metadata
+        <span class="cov8" title="1">db.metadata = metadata{}
+        err = db.metadata.Load(db.path)
+        if err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("load metadata: %w", err)
+        }</span>
+
+        // Check the DB consistency and possibly recover from a corrupted
+        // state
+        <span class="cov8" title="1">return sanityCheck(db)</span>
+}
+
+func createDatabaseStorage(db *DB) error <span class="cov8" title="1">{
+        paths := []string{
+                db.path,
+                filepath.Join(db.path, dataDirectory),
+                filepath.Join(db.path, metadataDirectory),
+        }
+
+        if err := mkdirs(paths, defaultDirPermissions); err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("create directories: %w", err)
+        }</span>
+
+        // Sync the database
+        <span class="cov8" title="1">err := db.Sync()
+        if err != nil </span><span class="cov0" title="0">{
+                return fmt.Errorf("sync: %w", err)
+        }</span>
+        <span class="cov8" title="1">return nil</span>
+}
+
+// Check version, totalBuckets and the generations. Recover from a corrupted
+// database if the generation checkpoint doesn't match the current generation.
+func sanityCheck(db *DB) error <span class="cov8" title="1">{
+        if err := db.metadata.Validate(); err != nil </span><span class="cov8" title="1">{
+                return err
+        }</span>
+        // Check generations
+        <span class="cov8" title="1">if db.metadata.Generation != db.metadata.Checkpoint </span><span class="cov8" title="1">{
+                return recoverDatabase(db)
+        }</span>
+        <span class="cov8" title="1">return nil</span>
+}
+</pre>
+		
+		<pre class="file" id="file3" style="display: none">package internal
+
+// TKey is the key type used by the cache.
+type TKey = string
+
+// Cache is a generic cache interface.
+type Cache[TValue any] interface {
+        // Get retrieves a value from the cache based on the provided key. It
+        // returns the value and a boolean indicating whether the value was
+        // found in the cache.
+        Get(key TKey) (TValue, bool)
+
+        // Put adds a new key-value pair to the cache.
+        Put(key TKey, value TValue)
+
+        // Delete removes a value from the cache based on the provided key.
+        Delete(key TKey)
+}
+
+// Default Cache
+
+// DefaultCache is the default implementation of the Cache interface. It is not
+// safe for concurrent use, as it meant to be embedded in code that does the
+// concurrency control.
+type DefaultCache[TValue any] struct {
+        cache  Cache[TValue]
+        hits   int
+        misses int
+}
+
+// Assert DefaultCache implements Cache
+var _ Cache[any] = (*DefaultCache[any])(nil)
+
+// NewCache creates a new cache based on the provided maximum length.
+//
+// Setting the maxLength to -1 or less will disable the eviction of elements
+// from the cache. A maxLength of 0 will create a pass-through cache that
+// does nothing.
+func NewCache[TValue any](maxLength int) *DefaultCache[TValue] <span class="cov8" title="1">{
+        var c Cache[TValue]
+        switch </span>{
+        case maxLength &lt;= -1:<span class="cov8" title="1">
+                c = newUnboundedCache[TValue]()</span>
+        case maxLength == 0:<span class="cov8" title="1">
+                c = newPassThroughCache[TValue]()</span>
+        default:<span class="cov8" title="1">
+                c = newRandomCache[TValue](maxLength)</span>
+        }
+        <span class="cov8" title="1">return newCacheWithBase[TValue](c)</span>
+}
+
+func newCacheWithBase[TValue any](c Cache[TValue]) *DefaultCache[TValue] <span class="cov8" title="1">{
+        return &amp;DefaultCache[TValue]{cache: c}
+}</span>
+
+// Get retrieves a value from the cache based on the provided key. It
+// returns the value and a boolean indicating whether the value was
+// found in the cache.
+func (c *DefaultCache[TValue]) Get(key TKey) (TValue, bool) <span class="cov8" title="1">{
+        v, ok := c.cache.Get(key)
+        if !ok </span><span class="cov8" title="1">{
+                c.misses++
+                return v, false
+        }</span>
+        <span class="cov8" title="1">c.hits++
+        return v, true</span>
+}
+
+// Put adds a new key-value pair to the cache.
+func (c *DefaultCache[TValue]) Put(key TKey, value TValue) <span class="cov8" title="1">{
+        c.cache.Put(key, value)
+}</span>
+
+// Delete removes a value from the cache based on the provided key.
+func (c *DefaultCache[TValue]) Delete(key TKey) <span class="cov8" title="1">{ c.cache.Delete(key) }</span>
+
+// Hits returns the number of cache hits (i.e. the number of Get calls that
+// found the value in the cache).
+func (c *DefaultCache[TValue]) Hits() int <span class="cov8" title="1">{ return c.hits }</span>
+
+// Misses returns the number of cache misses (i.e. the number of Get calls that
+// did not find the value in the cache).
+func (c *DefaultCache[TValue]) Misses() int <span class="cov8" title="1">{ return c.misses }</span>
+
+// ResetRatio resets the ratio of hits to misses.
+func (c *DefaultCache[TValue]) ResetRatio() <span class="cov8" title="1">{
+        c.misses = 0
+        c.hits = 0
+}</span>
+
+// Unbounded Cache
+
+type unboundedCache[TValue any] struct {
+        m map[TKey]TValue
+}
+
+// Check unboundedCache implements Cache interface
+var _ Cache[any] = (*unboundedCache[any])(nil)
+
+func newUnboundedCache[TValue any]() *unboundedCache[TValue] <span class="cov8" title="1">{
+        return &amp;unboundedCache[TValue]{
+                m: make(map[TKey]TValue),
+        }
+}</span>
+
+func (c *unboundedCache[TValue]) Get(key TKey) (TValue, bool) <span class="cov8" title="1">{
+        v, ok := c.m[key]
+        return v, ok
+}</span>
+
+func (c *unboundedCache[TValue]) Put(key TKey, value TValue) <span class="cov8" title="1">{
+        c.m[key] = value
+}</span>
+
+func (c *unboundedCache[TValue]) Delete(key TKey) <span class="cov8" title="1">{
+        delete(c.m, key)
+}</span>
+
+// Pass-Through Cache
+
+// passThroughCache is a simple pass-through cache.
+type passThroughCache[TValue any] struct{}
+
+// Check passThroughCache implements Cache interface
+var _ Cache[any] = (*passThroughCache[any])(nil)
+
+// newPassThroughCache creates a new pass-through cache.
+func newPassThroughCache[TValue any]() *passThroughCache[TValue] <span class="cov8" title="1">{
+        return &amp;passThroughCache[TValue]{}
+}</span>
+
+func (passThroughCache[TValue]) Get(TKey) (v TValue, ok bool) <span class="cov8" title="1">{ return }</span>
+
+func (passThroughCache[TValue]) Put(TKey, TValue) {<span class="cov8" title="1">}</span>
+
+func (passThroughCache[TValue]) Delete(TKey) {<span class="cov8" title="1">}</span>
+
+// Random Cache
+
+// randomCache provides a cache that evicts elements randomly.
+type randomCache[TValue any] struct {
+        cache   map[TKey]TValue
+        maxSize int
+}
+
+// Check randomCache implements Cache interface
+var _ Cache[any] = (*randomCache[any])(nil)
+
+// newRandomCache creates a new instance of the randomCache struct, that can
+// hold up to maxSize elements.
+//
+// Setting the maxSize to 0 or less will disable the eviction of elements
+// from the cache.
+func newRandomCache[TValue any](maxSize int) *randomCache[TValue] <span class="cov8" title="1">{
+        return &amp;randomCache[TValue]{
+                cache:   make(map[TKey]TValue),
+                maxSize: maxSize,
+        }
+}</span>
+
+func (c *randomCache[TValue]) Get(key TKey) (value TValue, ok bool) <span class="cov8" title="1">{
+        value, ok = c.cache[key]
+        return value, ok
+}</span>
+
+func (c *randomCache[TValue]) Put(key TKey, value TValue) <span class="cov8" title="1">{
+        if c.maxSize &lt;= 0 || len(c.cache) &lt; c.maxSize </span><span class="cov8" title="1">{
+                c.cache[key] = value
+                return
+        }</span>
+        // Remove any key and save the new one
+        <span class="cov8" title="1">for k := range c.cache </span><span class="cov8" title="1">{
+                delete(c.cache, k)
+                break</span>
+        }
+        <span class="cov8" title="1">c.cache[key] = value</span>
+}
+
+func (c *randomCache[TValue]) Delete(key TKey) <span class="cov8" title="1">{
+        delete(c.cache, key)
+}</span>
+</pre>
+		
+		<pre class="file" id="file4" style="display: none">package sdb
+
+import (
+        "bytes"
+        "encoding/gob"
+        "fmt"
+        "os"
+        "path/filepath"
+)
+
+type metadata struct {
+        Version      uint64
+        TotalEntries uint64
+        Generation   uint64
+        Checkpoint   uint64
+}
+
+func makeMetadata() metadata <span class="cov8" title="1">{
+        return metadata{
+                Version:      version,
+                TotalEntries: 0,
+                Generation:   0,
+                Checkpoint:   0,
+        }
+}</span>
+
+func (*metadata) FilePath() string <span class="cov8" title="1">{
+        return filepath.Join(metadataDirectory, "meta.gob")
+}</span>
+
+func (m *metadata) Validate() error <span class="cov8" title="1">{
+        if m.Version != version </span><span class="cov8" title="1">{
+                return fmt.Errorf("version mismatch: expected %d, got %d",
+                        version, m.Version)
+        }</span>
+        <span class="cov8" title="1">return nil</span>
+}
+
+func (m *metadata) Load(path string) error <span class="cov8" title="1">{
+        data, err := os.ReadFile(filepath.Join(path, m.FilePath()))
+        if err != nil </span><span class="cov0" title="0">{
+                return fmt.Errorf("read file: %w", err)
+        }</span>
+        <span class="cov8" title="1">return m.Decode(data)</span>
+}
+
+func (m *metadata) Save(path string) error <span class="cov8" title="1">{
+        data, err := m.Encode()
+        if err != nil </span><span class="cov0" title="0">{
+                return fmt.Errorf("encode metadata: %w", err)
+        }</span>
+        <span class="cov8" title="1">w := newAtomicWriter(false)
+        return w.WriteFile(
+                filepath.Join(path, m.FilePath()),
+                data,
+                false,
+        )</span>
+}
+
+func (m *metadata) Encode() ([]byte, error) <span class="cov8" title="1">{
+        var buf bytes.Buffer
+        enc := gob.NewEncoder(&amp;buf)
+        err := enc.Encode(m)
+        if err != nil </span><span class="cov0" title="0">{
+                return nil, fmt.Errorf("encode gob: %w", err)
+        }</span>
+        <span class="cov8" title="1">return buf.Bytes(), nil</span>
+}
+
+func (m *metadata) Decode(data []byte) error <span class="cov8" title="1">{
+        dec := gob.NewDecoder(bytes.NewReader(data))
+        return dec.Decode(m)
+}</span>
+</pre>
+		
+		<pre class="file" id="file5" style="display: none">package sdb
+
+import "github.com/lucmq/go-shelve/sdb/internal"
+
+// Option is passed to the Open function to create a customized DB.
+type Option func(*DB)
+
+// WithCacheSize sets the size of the cache used by the database. A value of -1
+// represents an unlimited cache and a value of 0 disables the cache. The
+// default cache size is -1.
+func WithCacheSize(size int64) Option <span class="cov8" title="1">{
+        return func(db *DB) </span><span class="cov8" title="1">{
+                db.cache = internal.NewCache[cacheEntry](int(size))
+        }</span>
+}
+
+// WithSynchronousWrites enables synchronous writes to the database. By default,
+// synchronous writes are disabled.
+func WithSynchronousWrites(sync bool) Option <span class="cov8" title="1">{
+        return func(db *DB) </span><span class="cov8" title="1">{
+                db.syncWrites = sync
+        }</span>
+}
+</pre>
+		
+		<pre class="file" id="file6" style="display: none">package sdb
+
+import (
+        "fmt"
+        "path/filepath"
+)
+
+// Recover the database from a corrupted state, detected at initialization.
+func recoverDatabase(db *DB) error <span class="cov8" title="1">{
+        // Note: We have the following:
+        // - The DB design is simple, and all operations require at most one file
+        // mutation.
+        // - The metadata is stored in a single file, and all operations require
+        // at most one file mutation.
+        // - Currently, the only thing that can get corrupted is the metadata, in
+        // particular, the metadata.TotalEntries count.
+        //
+        // Thus, the recovery process can be limited to counting the number of
+        // files in the data folder and updating the metadata.
+        dataRoot := filepath.Join(db.path, dataDirectory)
+
+        totalItems, err := countItems(dataRoot)
+        if err != nil </span><span class="cov0" title="0">{
+                return fmt.Errorf("count items: %w", err)
+        }</span>
+
+        <span class="cov8" title="1">db.metadata.TotalEntries = totalItems
+        db.metadata.Checkpoint = db.metadata.Generation
+
+        err = db.metadata.Save(db.path)
+        if err != nil </span><span class="cov0" title="0">{
+                return fmt.Errorf("sync metadata: %w", err)
+        }</span>
+        <span class="cov8" title="1">return nil</span>
+}
+
+func countItems(path string) (uint64, error) <span class="cov8" title="1">{
+        // Each database record is represented by a regular file.
+        return countFiles(path)
+}</span>
+</pre>
+		
+		<pre class="file" id="file7" style="display: none">package shelve
+
+import (
+        "bytes"
+        "encoding/gob"
+        "encoding/json"
+        "fmt"
+        "strconv"
+)
+
+// Codec is the interface for encoding and decoding data stored by Shelf.
+//
+// The go-shelve module natively supports the following codecs:
+//   - [GobCodec]: Returns a Codec for the [gob] format.
+//   - [JSONCodec]: Returns a Codec for the JSON format.
+//   - [StringCodec]: Returns a Codec for values that can be represented as
+//     strings.
+//
+// Additional codecs are provided by the packages in [driver/encoding].
+//
+// [driver/encoding]: https://pkg.go.dev/github.com/lucmq/go-shelve/driver/encoding
+type Codec interface {
+        // Encode returns the Codec encoding of v as a byte slice.
+        Encode(v any) ([]byte, error)
+
+        // Decode parses the encoded data and stores the result in the value
+        // pointed to by v. It is the inverse of Encode.
+        Decode(data []byte, v any) error
+}
+
+// GobCodec Returns a Codec for the [gob] format, a self-describing
+// serialization format native to Go.
+//
+// Gob is a binary format and is more compact than text-based formats like
+// JSON.
+func GobCodec() Codec <span class="cov8" title="1">{ return gobCodec{} }</span>
+
+// JSONCodec Returns a Codec for the JSON format.
+func JSONCodec() Codec <span class="cov8" title="1">{ return jsonCodec{} }</span>
+
+// StringCodec Returns a Codec for values that can be represented as strings.
+func StringCodec() Codec <span class="cov8" title="1">{ return stringCodec{} }</span>
+
+// Gob Codec
+
+type gobCodec struct{}
+
+func (gobCodec) Encode(value any) ([]byte, error) <span class="cov8" title="1">{
+        var buf bytes.Buffer
+        enc := gob.NewEncoder(&amp;buf)
+        err := enc.Encode(value)
+        if err != nil </span><span class="cov8" title="1">{
+                return nil, fmt.Errorf("encode gob: %w", err)
+        }</span>
+        <span class="cov8" title="1">return buf.Bytes(), nil</span>
+}
+
+func (gobCodec) Decode(data []byte, value any) error <span class="cov8" title="1">{
+        dec := gob.NewDecoder(bytes.NewReader(data))
+        err := dec.Decode(value)
+        if err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("decode gob: %w", err)
+        }</span>
+        <span class="cov8" title="1">return nil</span>
+}
+
+// Json Codec
+
+type jsonCodec struct{}
+
+func (jsonCodec) Encode(value any) ([]byte, error) <span class="cov8" title="1">{
+        return json.MarshalIndent(value, "", "  ")
+}</span>
+
+func (jsonCodec) Decode(data []byte, value any) error <span class="cov8" title="1">{
+        return json.Unmarshal(data, value)
+}</span>
+
+// String Codec
+
+type stringCodec struct{}
+
+func (stringCodec) Encode(value any) ([]byte, error) <span class="cov8" title="1">{
+        switch v := value.(type) </span>{
+        case string:<span class="cov8" title="1">
+                return []byte(v), nil</span>
+        case int:<span class="cov8" title="1">
+                return []byte(strconv.Itoa(v)), nil</span>
+        case int64:<span class="cov8" title="1">
+                return []byte(strconv.FormatInt(v, 10)), nil</span>
+        case uint64:<span class="cov8" title="1">
+                return []byte(strconv.FormatUint(v, 10)), nil</span>
+        default:<span class="cov8" title="1">
+                return []byte(fmt.Sprintf("%v", value)), nil</span>
+        }
+}
+
+func (stringCodec) Decode(data []byte, value any) error <span class="cov8" title="1">{
+        switch v := value.(type) </span>{
+        case *string:<span class="cov8" title="1">
+                *v = string(data)
+                return nil</span>
+        case *int:<span class="cov8" title="1">
+                i, err := strconv.Atoi(string(data))
+                *v = i
+                return err</span>
+        case *int64:<span class="cov8" title="1">
+                i, err := strconv.ParseInt(string(data), 10, 64)
+                *v = i
+                return err</span>
+        case *uint64:<span class="cov8" title="1">
+                u, err := strconv.ParseUint(string(data), 10, 64)
+                *v = u
+                return err</span>
+        default:<span class="cov8" title="1">
+                _, err := fmt.Sscanf(string(data), "%v", value)
+                return err</span>
+        }
+}
+</pre>
+		
+		<pre class="file" id="file8" style="display: none">// Package shelve provides a persistent, map-like object called Shelf. It lets you
+// store and retrieve Go objects directly, with the serialization and storage handled
+// automatically by the Shelf. Additionally, you can customize the underlying
+// key-value storage and serialization codec to better suit your application's needs.
+//
+// This package is inspired by the `shelve` module from the Python standard library
+// and aims to provide a similar set of functionalities.
+//
+// By default, a Shelf serializes data using the Gob format and stores it using `sdb`
+// (for "shelve-db"), a simple key-value storage created for this project. This
+// database should be good enough for a broad range of applications, but the modules
+// in [go-shelve/driver] provide additional options for configuring the `Shelf` with
+// other databases and Codecs.
+//
+// [go-shelve/driver]: https://pkg.go.dev/github.com/lucmq/go-shelve/driver
+package shelve
+
+import (
+        "fmt"
+
+        "github.com/lucmq/go-shelve/sdb"
+)
+
+const (
+        // Asc and Desc can be used with the Shelf.Items method to make the
+        // iteration order ascending or descending respectively.
+        //
+        // They are just syntactic sugar to make the iteration order more
+        // explicit.
+        Asc = 1
+
+        // Desc is the opposite of Asc.
+        Desc = -1
+
+        // All can be used with the Shelf.Items method to iterate over all
+        // items in the database. It is the same as the -1 value.
+        All = -1
+)
+
+// Yield is a function called when iterating over key-value pairs in the
+// Shelf. If Yield returns false or an error, the iteration stops.
+type Yield[K, V any] func(key K, value V) (bool, error)
+
+// A Shelf is a persistent, map-like object. It is used together with an
+// underlying key-value storage to store Go objects directly.
+//
+// Stored values can be of arbitrary types, but the keys must be comparable.
+//
+// The values are encoded as [Gob], and keys, if they are strings or integers,
+// are encoded as strings. Otherwise, they will also be encoded as Gob.
+//
+// For storage, the underlying database is an instance of the [sdb.DB]
+// ("shelve-db") key-value store.
+//
+// The underlying storage and codec Shelf uses can be configured with the
+// [Option] functions.
+//
+// [Gob]: https://pkg.go.dev/encoding/gob
+type Shelf[K comparable, V any] struct {
+        db       DB
+        codec    Codec
+        keyCodec Codec
+}
+
+// Option is passed to the Open function to create a customized Shelf.
+type Option func(any)
+
+type options struct {
+        DB       DB
+        Codec    Codec
+        KeyCodec Codec
+}
+
+// WithDatabase specifies the underlying database to use. By default, the
+// [sdb.DB] ("shelve-db") key-value storage is used.
+//
+// The packages in [driver/db] packages provide support for others databases in
+// the Go ecosystem, like [Bolt] and [Badger].
+//
+// [driver/db]: https://pkg.go.dev/github.com/lucmq/go-shelve/driver/db
+// [Bolt]: https://pkg.go.dev/github.com/etcd-io/bbolt
+// [Badger]: https://pkg.go.dev/github.com/dgraph-io/badger
+func WithDatabase(db DB) Option <span class="cov8" title="1">{
+        return func(v any) </span><span class="cov8" title="1">{
+                opt := v.(*options)
+                opt.DB = db
+        }</span>
+}
+
+// WithCodec specifies the Codec to use. By default, a codec for the Gob format
+// from the standard library ([encoding/gob]) is used.
+//
+// Additional Codecs can be found in the packages in [driver/encoding].
+//
+// [driver/encoding]: https://pkg.go.dev/github.com/lucmq/go-shelve/driver/encoding
+func WithCodec(c Codec) Option <span class="cov8" title="1">{
+        return func(v any) </span><span class="cov8" title="1">{
+                opt := v.(*options)
+                opt.Codec = c
+        }</span>
+}
+
+// WithKeyCodec specifies the Codec to use with keys. By default, if the key is
+// a string or an integer type (both signed and unsigned), the [StringCodec] is
+// used. Otherwise, keys are encoded as Gob ([encoding/gob]).
+//
+// Additional Codecs can be found in the packages in [driver/encoding].
+//
+// [driver/encoding]: https://pkg.go.dev/github.com/lucmq/go-shelve/driver/encoding
+func WithKeyCodec(c Codec) Option <span class="cov8" title="1">{
+        return func(v any) </span><span class="cov8" title="1">{
+                opt := v.(*options)
+                opt.KeyCodec = c
+        }</span>
+}
+
+// Open creates a new Shelf.
+//
+// The path parameter specifies the filesystem path to the database files. It
+// can be a directory or a regular file, depending on the underlying database
+// implementation. With the default database [sdb.DB], it will point to a
+// directory.
+func Open[K comparable, V any](path string, opts ...Option) (
+        *Shelf[K, V],
+        error,
+) <span class="cov8" title="1">{
+        var k K
+        o := options{
+                Codec:    GobCodec(),
+                KeyCodec: defaultKeyCodec(k),
+        }
+        for _, option := range opts </span><span class="cov8" title="1">{
+                option(&amp;o)
+        }</span>
+
+        <span class="cov8" title="1">if o.DB == nil </span><span class="cov8" title="1">{
+                db, err := sdb.Open(path)
+                if err != nil </span><span class="cov8" title="1">{
+                        return nil, fmt.Errorf("open db: %w", err)
+                }</span>
+                <span class="cov8" title="1">o.DB = db</span>
+        }
+
+        <span class="cov8" title="1">return &amp;Shelf[K, V]{
+                db:       o.DB,
+                codec:    o.Codec,
+                keyCodec: o.KeyCodec,
+        }, nil</span>
+}
+
+// Close synchronizes and closes the Shelf.
+func (s *Shelf[K, V]) Close() error <span class="cov8" title="1">{
+        return s.db.Close()
+}</span>
+
+// Len returns the number of items in the Shelf. It returns the number
+// of items as an int64. If an error occurs, it returns -1.
+func (s *Shelf[K, V]) Len() int64 <span class="cov8" title="1">{
+        return s.db.Len()
+}</span>
+
+// Sync synchronizes the Shelf contents to persistent storage.
+func (s *Shelf[K, V]) Sync() error <span class="cov8" title="1">{
+        return s.db.Sync()
+}</span>
+
+// Has reports whether a key exists in the Shelf.
+func (s *Shelf[K, V]) Has(key K) (bool, error) <span class="cov8" title="1">{
+        data, err := s.keyCodec.Encode(key)
+        if err != nil </span><span class="cov8" title="1">{
+                return false, fmt.Errorf("encode: %w", err)
+        }</span>
+        <span class="cov8" title="1">ok, err := s.db.Has(data)
+        if err != nil </span><span class="cov8" title="1">{
+                return false, fmt.Errorf("has: %w", err)
+        }</span>
+        <span class="cov8" title="1">return ok, nil</span>
+}
+
+// Get retrieves the value associated with a key from the Shelf. If the key is
+// not found, it returns nil.
+func (s *Shelf[K, V]) Get(key K) (value V, ok bool, err error) <span class="cov8" title="1">{
+        data, err := s.keyCodec.Encode(key)
+        if err != nil </span><span class="cov8" title="1">{
+                return *new(V), false, fmt.Errorf("encode: %w", err)
+        }</span>
+        <span class="cov8" title="1">vData, err := s.db.Get(data)
+        if err != nil </span><span class="cov8" title="1">{
+                return *new(V), false, fmt.Errorf("get: %w", err)
+        }</span>
+        <span class="cov8" title="1">if vData == nil </span><span class="cov8" title="1">{
+                return *new(V), false, nil
+        }</span>
+        <span class="cov8" title="1">var v V
+        err = s.codec.Decode(vData, &amp;v)
+        return v, true, err</span>
+}
+
+// Put adds a key-value pair to the Shelf. If the key already exists, it
+// overwrites the existing value.
+func (s *Shelf[K, V]) Put(key K, value V) error <span class="cov8" title="1">{
+        data, err := s.keyCodec.Encode(key)
+        if err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("encode key: %w", err)
+        }</span>
+        <span class="cov8" title="1">vData, err := s.codec.Encode(value)
+        if err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("encode value: %w", err)
+        }</span>
+        <span class="cov8" title="1">err = s.db.Put(data, vData)
+        if err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("put: %w", err)
+        }</span>
+        <span class="cov8" title="1">return nil</span>
+}
+
+// Delete removes a key-value pair from the Shelf.
+func (s *Shelf[K, V]) Delete(key K) error <span class="cov8" title="1">{
+        data, err := s.keyCodec.Encode(key)
+        if err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("encode: %w", err)
+        }</span>
+        <span class="cov8" title="1">err = s.db.Delete(data)
+        if err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("delete: %w", err)
+        }</span>
+        <span class="cov8" title="1">return nil</span>
+}
+
+// Items iterates over key-value pairs in the Shelf, calling fn(k, v) for each
+// pair in the sequence. The iteration stops early if the function fn returns
+// false.
+//
+// The start parameter specifies the key from which the iteration should start.
+// If the start parameter is nil, the iteration will begin from the first key
+// in the Shelf.
+//
+// The n parameter specifies the maximum number of items to iterate over. If n
+// is -1 or less, all items will be iterated.
+//
+// The step parameter specifies the number of items to skip between each
+// iteration. A negative value for step will cause the iteration to occur in
+// reverse order.
+//
+// When iterating over key-value pairs in a Shelf, the order of iteration may
+// not be sorted. Some database implementations may ignore the start parameter
+// or not support iteration in reverse order.
+//
+// The default database used with Shelf (sdb.DB) does not yield items in any
+// particular order and ignores the start parameter.
+func (s *Shelf[K, V]) Items(start *K, n, step int, fn Yield[K, V]) error <span class="cov8" title="1">{
+        dbFn := func(k, v []byte) (bool, error) </span><span class="cov8" title="1">{
+                var key K
+                var value V
+                err := s.keyCodec.Decode(k, &amp;key)
+                if err != nil </span><span class="cov8" title="1">{
+                        return false, fmt.Errorf("decode key: %w", err)
+                }</span>
+                <span class="cov8" title="1">if len(v) != 0 </span><span class="cov8" title="1">{
+                        err = s.codec.Decode(v, &amp;value)
+                        if err != nil </span><span class="cov8" title="1">{
+                                return false, fmt.Errorf("decode value: %w", err)
+                        }</span>
+                }
+                <span class="cov8" title="1">return fn(key, value)</span>
+        }
+        <span class="cov8" title="1">return s.iterate(start, n, step, dbFn)</span>
+}
+
+// Keys iterates over all keys in the Shelf and calls the user-provided
+// function fn for each key. The details of the iteration are the same as
+// for [Shelf.Items].
+//
+// The value parameter for fn will always be the zero value for the type V.
+func (s *Shelf[K, V]) Keys(start *K, n, step int, fn Yield[K, V]) error <span class="cov8" title="1">{
+        dbFn := func(k, _ []byte) (bool, error) </span><span class="cov8" title="1">{
+                var key K
+                var zero V
+                err := s.keyCodec.Decode(k, &amp;key)
+                if err != nil </span><span class="cov8" title="1">{
+                        return false, fmt.Errorf("decode: %w", err)
+                }</span>
+                <span class="cov8" title="1">return fn(key, zero)</span>
+        }
+        <span class="cov8" title="1">return s.iterate(start, n, step, dbFn)</span>
+}
+
+// Values iterates over all values in the Shelf and calls the user-provided
+// function fn for each value. The details of the iteration are the same as
+// for [Shelf.Items].
+//
+// The key parameter for fn will always be the zero value for the type K.
+func (s *Shelf[K, V]) Values(start *K, n, step int, fn Yield[K, V]) error <span class="cov8" title="1">{
+        dbFn := func(_, v []byte) (bool, error) </span><span class="cov8" title="1">{
+                var zero K
+                var value V
+                err := s.codec.Decode(v, &amp;value)
+                if err != nil </span><span class="cov8" title="1">{
+                        return false, fmt.Errorf("decode: %w", err)
+                }</span>
+                <span class="cov8" title="1">return fn(zero, value)</span>
+        }
+        <span class="cov8" title="1">return s.iterate(start, n, step, dbFn)</span>
+}
+
+func (s *Shelf[K, V]) iterate(
+        start *K,
+        n, step int,
+        fn func(k, v []byte) (bool, error),
+) error <span class="cov8" title="1">{
+        var from []byte = nil
+        var err error
+        if start != nil </span><span class="cov8" title="1">{
+                from, err = s.keyCodec.Encode(*start)
+                if err != nil </span><span class="cov8" title="1">{
+                        return fmt.Errorf("encode start: %w", err)
+                }</span>
+        }
+
+        <span class="cov8" title="1">var order int
+        if step &gt; 0 </span><span class="cov8" title="1">{
+                order = Asc
+        }</span> else<span class="cov8" title="1"> if step &lt; 0 </span><span class="cov8" title="1">{
+                order = Desc
+                step = -step
+        }</span> else<span class="cov8" title="1"> {
+                return nil
+        }</span>
+
+        <span class="cov8" title="1">var total int
+        var counter = step - 1 // 0, 1, ..., step - 1
+
+        return s.db.Items(from, order, func(k, v []byte) (bool, error) </span><span class="cov8" title="1">{
+                if n &gt; 0 &amp;&amp; total &gt;= n </span><span class="cov8" title="1">{
+                        return false, nil
+                }</span>
+
+                // Increase counter until the step is reached
+                <span class="cov8" title="1">if counter &lt; step-1 </span><span class="cov8" title="1">{
+                        counter++
+                        return true, nil
+                }</span>
+                <span class="cov8" title="1">counter = 0
+
+                total++
+                return fn(k, v)</span>
+        })
+}
+
+// Helpers
+
+func defaultKeyCodec(key any) Codec <span class="cov8" title="1">{
+        switch key.(type) </span>{
+        case int8, int16, int32, int64, int:<span class="cov8" title="1">
+                return StringCodec()</span>
+        case uint8, uint16, uint32, uint64, uint:<span class="cov8" title="1">
+                return StringCodec()</span>
+        case string:<span class="cov8" title="1">
+                return StringCodec()</span>
+        default:<span class="cov8" title="1">
+                return GobCodec()</span>
+        }
+}
+</pre>
+		
+		</div>
+	</body>
+	<script>
+	(function() {
+		var files = document.getElementById('files');
+		var visible;
+		files.addEventListener('change', onChange, false);
+		function select(part) {
+			if (visible)
+				visible.style.display = 'none';
+			visible = document.getElementById(part);
+			if (!visible)
+				return;
+			files.value = part;
+			visible.style.display = 'block';
+			location.hash = part;
+		}
+		function onChange() {
+			select(files.value);
+			window.scrollTo(0, 0);
+		}
+		if (location.hash != "") {
+			select(location.hash.substr(1));
+		}
+		if (!visible) {
+			select("file0");
+		}
+	})();
+	</script>
+</html>
