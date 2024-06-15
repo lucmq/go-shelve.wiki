@@ -55,7 +55,7 @@
 			<div id="nav">
 				<select id="files">
 				
-				<option value="file0">github.com/lucmq/go-shelve/sdb/db.go (96.4%)</option>
+				<option value="file0">github.com/lucmq/go-shelve/sdb/db.go (97.3%)</option>
 				
 				<option value="file1">github.com/lucmq/go-shelve/sdb/fs.go (92.5%)</option>
 				
@@ -461,12 +461,12 @@ func parseKey(path string) ([]byte, error) <span class="cov8" title="1">{
 // The I/O done by this function should be amortized between many mutations.
 func prepareForMutation(db *DB) error <span class="cov8" title="1">{
         ok := db.mu.TryLock()
-        defer db.mu.Unlock()
-
-        if !ok </span><span class="cov0" title="0">{
+        if !ok </span><span class="cov8" title="1">{
                 return nil
         }</span>
-        <span class="cov8" title="1">if db.metadata.Generation != db.metadata.Checkpoint </span><span class="cov8" title="1">{
+        <span class="cov8" title="1">defer db.mu.Unlock()
+
+        if db.metadata.Generation != db.metadata.Checkpoint </span><span class="cov8" title="1">{
                 // Already drifted
                 return nil
         }</span>
