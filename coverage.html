@@ -57,21 +57,23 @@
 				
 				<option value="file0">github.com/lucmq/go-shelve/sdb/db.go (97.3%)</option>
 				
-				<option value="file1">github.com/lucmq/go-shelve/sdb/fs.go (92.5%)</option>
+				<option value="file1">github.com/lucmq/go-shelve/sdb/fs.go (92.4%)</option>
 				
-				<option value="file2">github.com/lucmq/go-shelve/sdb/init.go (92.3%)</option>
+				<option value="file2">github.com/lucmq/go-shelve/sdb/fs_unix.go (100.0%)</option>
 				
-				<option value="file3">github.com/lucmq/go-shelve/sdb/internal/cache.go (100.0%)</option>
+				<option value="file3">github.com/lucmq/go-shelve/sdb/init.go (92.3%)</option>
 				
-				<option value="file4">github.com/lucmq/go-shelve/sdb/metadata.go (86.4%)</option>
+				<option value="file4">github.com/lucmq/go-shelve/sdb/internal/cache.go (100.0%)</option>
 				
-				<option value="file5">github.com/lucmq/go-shelve/sdb/option.go (100.0%)</option>
+				<option value="file5">github.com/lucmq/go-shelve/sdb/metadata.go (86.4%)</option>
 				
-				<option value="file6">github.com/lucmq/go-shelve/sdb/recover.go (81.8%)</option>
+				<option value="file6">github.com/lucmq/go-shelve/sdb/option.go (100.0%)</option>
 				
-				<option value="file7">github.com/lucmq/go-shelve/shelve/codec.go (100.0%)</option>
+				<option value="file7">github.com/lucmq/go-shelve/sdb/recover.go (81.8%)</option>
 				
-				<option value="file8">github.com/lucmq/go-shelve/shelve/shelf.go (100.0%)</option>
+				<option value="file8">github.com/lucmq/go-shelve/shelve/codec.go (100.0%)</option>
+				
+				<option value="file9">github.com/lucmq/go-shelve/shelve/shelf.go (100.0%)</option>
 				
 				</select>
 			</div>
@@ -576,13 +578,6 @@ func (w *atomicWriter) WriteFile(path string, data []byte, excl bool) error <spa
         <span class="cov8" title="1">return renameFile(tmpPath, path)</span>
 }
 
-// renameFile atomically replaces the destination file or directory with the
-// source. It is guaranteed to either replace the target file entirely, or not
-// change either file.
-func renameFile(oldpath, newpath string) error <span class="cov8" title="1">{
-        return os.Rename(oldpath, newpath)
-}</span>
-
 // writeFile writes data to the named file, creating it if necessary.
 // If the file does not exist, WriteFile creates it with permissions perm (before umask);
 // otherwise writeFile truncates it before writing, without changing permissions.
@@ -681,7 +676,22 @@ func syncFile(path string) error <span class="cov8" title="1">{
 }
 </pre>
 		
-		<pre class="file" id="file2" style="display: none">package sdb
+		<pre class="file" id="file2" style="display: none">//go:build !windows
+// +build !windows
+
+package sdb
+
+import "os"
+
+// renameFile atomically replaces the destination file or directory with the
+// source. It is guaranteed to either replace the target file entirely, or not
+// change either file.
+func renameFile(oldpath, newpath string) error <span class="cov8" title="1">{
+        return os.Rename(oldpath, newpath)
+}</span>
+</pre>
+		
+		<pre class="file" id="file3" style="display: none">package sdb
 
 import (
         "fmt"
@@ -752,7 +762,7 @@ func sanityCheck(db *DB) error <span class="cov8" title="1">{
 }
 </pre>
 		
-		<pre class="file" id="file3" style="display: none">package internal
+		<pre class="file" id="file4" style="display: none">package internal
 
 // TKey is the key type used by the cache.
 type TKey = string
@@ -935,7 +945,7 @@ func (c *randomCache[TValue]) Delete(key TKey) <span class="cov8" title="1">{
 }</span>
 </pre>
 		
-		<pre class="file" id="file4" style="display: none">package sdb
+		<pre class="file" id="file5" style="display: none">package sdb
 
 import (
         "bytes"
@@ -1010,7 +1020,7 @@ func (m *metadata) Decode(data []byte) error <span class="cov8" title="1">{
 }</span>
 </pre>
 		
-		<pre class="file" id="file5" style="display: none">package sdb
+		<pre class="file" id="file6" style="display: none">package sdb
 
 import "github.com/lucmq/go-shelve/sdb/internal"
 
@@ -1035,7 +1045,7 @@ func WithSynchronousWrites(sync bool) Option <span class="cov8" title="1">{
 }
 </pre>
 		
-		<pre class="file" id="file6" style="display: none">package sdb
+		<pre class="file" id="file7" style="display: none">package sdb
 
 import (
         "fmt"
@@ -1077,7 +1087,7 @@ func countItems(path string) (uint64, error) <span class="cov8" title="1">{
 }</span>
 </pre>
 		
-		<pre class="file" id="file7" style="display: none">package shelve
+		<pre class="file" id="file8" style="display: none">package shelve
 
 import (
         "bytes"
@@ -1198,7 +1208,7 @@ func (stringCodec) Decode(data []byte, value any) error <span class="cov8" title
 }
 </pre>
 		
-		<pre class="file" id="file8" style="display: none">// Package shelve provides a persistent, map-like object called Shelf. It lets you
+		<pre class="file" id="file9" style="display: none">// Package shelve provides a persistent, map-like object called Shelf. It lets you
 // store and retrieve Go objects directly, with the serialization and storage handled
 // automatically by the Shelf. Additionally, you can customize the underlying
 // key-value storage and serialization codec to better suit your application's needs.
