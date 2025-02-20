@@ -55,7 +55,7 @@
 			<div id="nav">
 				<select id="files">
 				
-				<option value="file0">github.com/lucmq/go-shelve/sdb/db.go (97.3%)</option>
+				<option value="file0">github.com/lucmq/go-shelve/sdb/db.go (98.6%)</option>
 				
 				<option value="file1">github.com/lucmq/go-shelve/sdb/fs.go (92.4%)</option>
 				
@@ -189,6 +189,9 @@ const version = 1
 var (
         // ErrKeyTooLarge is returned when a key exceeds the maximum length.
         ErrKeyTooLarge = errors.New("key exceeds maximum length")
+
+        // ErrDatabaseClosed is returned when the database is closed.
+        ErrDatabaseClosed = errors.New("database is closed")
 )
 
 // Yield is a function called when iterating over key-value pairs in the
@@ -201,11 +204,22 @@ type Yield = func(key, value []byte) (bool, error)
 //
 // A DB is safe for concurrent use by multiple goroutines.
 type DB struct {
-        mu         sync.RWMutex
-        path       string
-        metadata   metadata
-        cache      internal.Cache[cacheEntry]
+        mu       sync.RWMutex
+        path     string
+        metadata metadata
+        cache    internal.Cache[cacheEntry]
+        closed   bool
+
+        // Controls the background sync loop.
+        done chan struct{}
+        wg   sync.WaitGroup
+
         syncWrites bool
+
+        // autoSync enables the background sync loop. Can be removed if a WAL
+        // is adopted for consistency, since the WAL would handle the sync
+        // loop unnecessary.
+        autoSync bool
 }
 
 // cacheEntry represents an entry in the cache.
@@ -220,10 +234,12 @@ func Open(path string, options ...Option) (*DB, error) <span class="cov8" title=
                 path:       path,
                 metadata:   makeMetadata(),
                 cache:      internal.NewCache[cacheEntry](-1),
+                done:       make(chan struct{}),
                 syncWrites: false,
+                autoSync:   true,
         }
 
-        // Apply options
+        // Apply options.
         for _, option := range options </span><span class="cov8" title="1">{
                 option(&amp;db)
         }</span>
@@ -232,39 +248,74 @@ func Open(path string, options ...Option) (*DB, error) <span class="cov8" title=
         if err != nil </span><span class="cov8" title="1">{
                 return nil, fmt.Errorf("initialize database: %w", err)
         }</span>
-        <span class="cov8" title="1">go syncMetadata(&amp;db)
 
-        return &amp;db, nil</span>
+        // Start the background loop if autoSync is enabled.
+        <span class="cov8" title="1">if db.autoSync </span><span class="cov8" title="1">{
+                db.wg.Add(1)
+                go syncMetadata(&amp;db)
+        }</span>
+
+        <span class="cov8" title="1">return &amp;db, nil</span>
 }
 
-// Close synchronizes and closes the database.
+// Close synchronizes and closes the database. Once Close() is called, no
+// further operations are valid and calls will fail with ErrDatabaseClosed.
 func (db *DB) Close() error <span class="cov8" title="1">{
-        return db.Sync()
-}</span>
+        // Acquire the lock and mark the DB as closed.
+        db.mu.Lock()
+        if db.closed </span><span class="cov8" title="1">{
+                db.mu.Unlock()
+                return nil
+        }</span>
+        <span class="cov8" title="1">db.closed = true
+        db.mu.Unlock()
+
+        // Signal the background goroutine to stop.
+        close(db.done)
+        db.wg.Wait()
+
+        // Reacquire the lock to perform the final sync.
+        db.mu.Lock()
+        defer db.mu.Unlock()
+
+        return syncInternal(db)</span>
+}
 
 // Len returns the number of items in the database. If an error occurs, it
 // returns -1.
 func (db *DB) Len() int64 <span class="cov8" title="1">{
-        return int64(db.metadata.TotalEntries)
-}</span>
+        db.mu.RLock()
+        defer db.mu.RUnlock()
+
+        if db.closed </span><span class="cov8" title="1">{
+                return -1
+        }</span>
+
+        <span class="cov8" title="1">return int64(db.metadata.TotalEntries)</span>
+}
 
 // Sync synchronizes the database to persistent storage.
 func (db *DB) Sync() error <span class="cov8" title="1">{
         db.mu.Lock()
         defer db.mu.Unlock()
 
-        // Mark as consistent
-        db.metadata.Checkpoint = db.metadata.Generation
+        if db.closed </span><span class="cov8" title="1">{
+                return ErrDatabaseClosed
+        }</span>
 
-        return db.metadata.Save(db.path)
-}</span>
+        <span class="cov8" title="1">return syncInternal(db)</span>
+}
 
 // Has reports whether a key exists in the database.
 func (db *DB) Has(key []byte) (bool, error) <span class="cov8" title="1">{
         db.mu.RLock()
         defer db.mu.RUnlock()
 
-        _, ok := db.cache.Get(string(key))
+        if db.closed </span><span class="cov8" title="1">{
+                return false, ErrDatabaseClosed
+        }</span>
+
+        <span class="cov8" title="1">_, ok := db.cache.Get(string(key))
         if ok </span><span class="cov8" title="1">{
                 return true, nil
         }</span>
@@ -283,7 +334,11 @@ func (db *DB) Get(key []byte) ([]byte, error) <span class="cov8" title="1">{
         db.mu.RLock()
         defer db.mu.RUnlock()
 
-        v, ok := db.cache.Get(string(key))
+        if db.closed </span><span class="cov8" title="1">{
+                return nil, ErrDatabaseClosed
+        }</span>
+
+        <span class="cov8" title="1">v, ok := db.cache.Get(string(key))
         if ok </span><span class="cov8" title="1">{
                 return v, nil
         }</span>
@@ -304,7 +359,7 @@ func (db *DB) Get(key []byte) ([]byte, error) <span class="cov8" title="1">{
 //
 // It returns an error if the key is greater than [MaxKeyLength].
 func (db *DB) Put(key, value []byte) error <span class="cov8" title="1">{
-        if err := prepareForMutation(db); err != nil </span><span class="cov0" title="0">{
+        if err := prepareForMutation(db); err != nil </span><span class="cov8" title="1">{
                 return fmt.Errorf("prepare for mutation: %w", err)
         }</span>
         <span class="cov8" title="1">if len(key) &gt; MaxKeyLength </span><span class="cov8" title="1">{
@@ -345,7 +400,7 @@ func putPath(db *DB, path string, value []byte) (updated bool, err error) <span 
 
 // Delete removes a key-value pair from the database.
 func (db *DB) Delete(key []byte) error <span class="cov8" title="1">{
-        if err := prepareForMutation(db); err != nil </span><span class="cov0" title="0">{
+        if err := prepareForMutation(db); err != nil </span><span class="cov8" title="1">{
                 return fmt.Errorf("prepare for mutation: %w", err)
         }</span>
         <span class="cov8" title="1">db.mu.Lock()
@@ -384,9 +439,17 @@ func (db *DB) Delete(key []byte) error <span class="cov8" title="1">{
 // goroutine as the iteration, as this would cause a deadlock.
 func (db *DB) Items(start []byte, order int, fn Yield) error <span class="cov8" title="1">{
         _, _ = start, order
+
+        db.mu.RLock()
+        if db.closed </span><span class="cov8" title="1">{
+                db.mu.RUnlock()
+                return ErrDatabaseClosed
+        }</span>
+        <span class="cov8" title="1">db.mu.RUnlock()
+
         root := filepath.Join(db.path, dataDirectory)
-        _, err := items(db, root, fn)
-        if err != nil </span><span class="cov8" title="1">{
+
+        if _, err := items(db, root, fn); err != nil </span><span class="cov8" title="1">{
                 return fmt.Errorf("walk data directory: %w", err)
         }</span>
         <span class="cov8" title="1">return nil</span>
@@ -476,7 +539,11 @@ func prepareForMutation(db *DB) error <span class="cov8" title="1">{
         }</span>
         <span class="cov8" title="1">defer db.mu.Unlock()
 
-        if db.metadata.Generation != db.metadata.Checkpoint </span><span class="cov8" title="1">{
+        if db.closed </span><span class="cov8" title="1">{
+                return ErrDatabaseClosed
+        }</span>
+
+        <span class="cov8" title="1">if db.metadata.Generation != db.metadata.Checkpoint </span><span class="cov8" title="1">{
                 // Already drifted
                 return nil
         }</span>
@@ -488,16 +555,35 @@ func prepareForMutation(db *DB) error <span class="cov8" title="1">{
         return db.metadata.Save(db.path)</span>
 }
 
+func syncInternal(db *DB) error <span class="cov8" title="1">{
+        // Mark as consistent
+        db.metadata.Checkpoint = db.metadata.Generation
+
+        return db.metadata.Save(db.path)
+}</span>
+
 // syncMetadata periodically syncs the metadata to persistent storage.
-func syncMetadata(d *DB) <span class="cov8" title="1">{
-        // Note: This is only done to decrease the chance of a recovery triggered
-        // in the initialization due to a user forgetting to call DB.Close() or a
-        // system crash. The database doesn't really depend on this mechanism and
-        // errors here can be ignored.
+//
+// Note: This is only done to decrease the chance of a recovery triggered
+// in the initialization due to a user forgetting to call DB.Close() or a
+// system crash. The database doesn't really depend on this mechanism and
+// errors here can be ignored.
+func syncMetadata(db *DB) <span class="cov8" title="1">{
+        defer db.wg.Done()
+
+        ticker := time.NewTicker(metadataSyncInterval)
+        defer ticker.Stop()
+
         for </span><span class="cov8" title="1">{
-                time.Sleep(metadataSyncInterval)
-                _ = d.Sync()
-        }</span>
+                select </span>{
+                case &lt;-ticker.C:<span class="cov0" title="0">
+                        _ = db.Sync()</span>
+
+                case &lt;-db.done:<span class="cov8" title="1">
+                        // The channel is closed in Close(); exit the goroutine.
+                        return</span>
+                }
+        }
 }
 </pre>
 		
