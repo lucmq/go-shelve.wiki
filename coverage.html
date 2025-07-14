@@ -175,7 +175,7 @@ func getCodec(name string) (shelve.Codec, error) <span class="cov8" title="1">{
         case "json":<span class="cov8" title="1">
                 return shelve.JSONCodec(), nil</span>
         case "text":<span class="cov8" title="1">
-                return shelve.StringCodec(), nil</span>
+                return shelve.TextCodec(), nil</span>
         default:<span class="cov8" title="1">
                 return nil, fmt.Errorf("unsupported codec: %s", name)</span>
         }
@@ -1481,7 +1481,7 @@ import (
 // The go-shelve module natively supports the following codecs:
 //   - [GobCodec]: Returns a Codec for the [gob] format.
 //   - [JSONCodec]: Returns a Codec for the [json] format.
-//   - [StringCodec]: Returns a Codec for values that can be represented as
+//   - [TextCodec]: Returns a Codec for values that can be represented as
 //     plain text.
 //
 // Additional codecs are provided by the packages in [driver/encoding].
@@ -1506,8 +1506,8 @@ func GobCodec() Codec <span class="cov8" title="1">{ return gobCodec{} }</span>
 // JSONCodec Returns a Codec for the JSON format.
 func JSONCodec() Codec <span class="cov8" title="1">{ return jsonCodec{} }</span>
 
-// StringCodec Returns a Codec for values that can be represented as plain text.
-func StringCodec() Codec <span class="cov8" title="1">{ return stringCodec{} }</span>
+// TextCodec Returns a Codec for values that can be represented as plain text.
+func TextCodec() Codec <span class="cov8" title="1">{ return textCodec{} }</span>
 
 // Gob Codec
 
@@ -1544,15 +1544,15 @@ func (jsonCodec) Decode(data []byte, value any) error <span class="cov8" title="
         return json.Unmarshal(data, value)
 }</span>
 
-// String Codec
+// Text Codec
 
-// stringCodec encodes scalar values, fixed-size byte arrays, and types that
+// textCodec encodes scalar values, fixed-size byte arrays, and types that
 // implement encoding.TextMarshaler.
 // It supports strings, booleans, integers, floats, and [N]byte arrays (encoded
 // as hex).
-type stringCodec struct{}
+type textCodec struct{}
 
-func (stringCodec) Encode(value any) ([]byte, error) <span class="cov8" title="1">{
+func (textCodec) Encode(value any) ([]byte, error) <span class="cov8" title="1">{
         switch v := value.(type) </span>{
         case string:<span class="cov8" title="1">
                 return []byte(v), nil</span>
@@ -1588,11 +1588,11 @@ func (stringCodec) Encode(value any) ([]byte, error) <span class="cov8" title="1
                 if encoded, ok := encodeFixedByteArray(value); ok </span><span class="cov8" title="1">{
                         return encoded, nil
                 }</span>
-                <span class="cov8" title="1">return nil, fmt.Errorf("stringCodec: unsupported type %T", value)</span>
+                <span class="cov8" title="1">return nil, fmt.Errorf("textCodec: unsupported type %T", value)</span>
         }
 }
 
-func (stringCodec) Decode(data []byte, value any) error <span class="cov8" title="1">{
+func (textCodec) Decode(data []byte, value any) error <span class="cov8" title="1">{
         str := string(data)
 
         switch v := value.(type) </span>{
@@ -1658,7 +1658,7 @@ func (stringCodec) Decode(data []byte, value any) error <span class="cov8" title
                 <span class="cov8" title="1">if err := decodeFixedByteArray(data, value); err == nil </span><span class="cov8" title="1">{
                         return nil
                 }</span>
-                <span class="cov8" title="1">return fmt.Errorf("stringCodec: unsupported decode target %T", value)</span>
+                <span class="cov8" title="1">return fmt.Errorf("textCodec: unsupported decode target %T", value)</span>
         }
 }
 
@@ -1749,7 +1749,7 @@ type Yield[K, V any] func(key K, value V) (bool, error)
 // Stored values can be of arbitrary types, but the keys must be comparable.
 //
 // By default, values are encoded using the JSON codec, and keys using the
-// StringCodec.
+// TextCodec.
 //
 // For storage, the underlying database is an instance of the [sdb.DB]
 // ("shelve-db") key-value store.
@@ -1803,7 +1803,7 @@ func WithCodec(c Codec) Option <span class="cov8" title="1">{
 // WithKeyCodec specifies the Codec to use for encoding keys.
 // By default, keys of type string, boolean, integer (signed or unsigned),
 // float, [N]byte arrays (e.g., [12]byte), or types that implement
-// [encoding.TextMarshaler] are encoded using [StringCodec].
+// [encoding.TextMarshaler] are encoded using [TextCodec].
 //
 // Additional Codecs can be found in the packages in [driver/encoding].
 //
@@ -2062,17 +2062,17 @@ func defaultKeyCodec(key any) (Codec, error) <span class="cov8" title="1">{
                 int, int8, int16, int32, int64,
                 uint, uint8, uint16, uint32, uint64,
                 float32, float64:<span class="cov8" title="1">
-                return StringCodec(), nil</span>
+                return TextCodec(), nil</span>
         default:<span class="cov8" title="1">
                 // Support TextMarshaler types
                 if _, ok := key.(encoding.TextMarshaler); ok </span><span class="cov8" title="1">{
-                        return StringCodec(), nil
+                        return TextCodec(), nil
                 }</span>
 
                 // Handle [N]byte arrays via reflection
                 <span class="cov8" title="1">val := reflect.ValueOf(key)
                 if val.Kind() == reflect.Array &amp;&amp; val.Type().Elem().Kind() == reflect.Uint8 </span><span class="cov8" title="1">{
-                        return StringCodec(), nil
+                        return TextCodec(), nil
                 }</span>
 
                 <span class="cov8" title="1">return nil, fmt.Errorf("unsupported key type %T: must explicitly set a key codec", key)</span>
