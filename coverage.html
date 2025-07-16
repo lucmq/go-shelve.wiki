@@ -3,7 +3,7 @@
 <html>
 	<head>
 		<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-		<title>sdb: Go Coverage Report</title>
+		<title>shelve: Go Coverage Report</title>
 		<style>
 			body {
 				background: black;
@@ -55,25 +55,27 @@
 			<div id="nav">
 				<select id="files">
 				
-				<option value="file0">github.com/lucmq/go-shelve/sdb/db.go (99.3%)</option>
+				<option value="file0">github.com/lucmq/go-shelve/cmd/shelve/main.go (100.0%)</option>
 				
-				<option value="file1">github.com/lucmq/go-shelve/sdb/fs.go (92.4%)</option>
+				<option value="file1">github.com/lucmq/go-shelve/sdb/db.go (98.6%)</option>
 				
-				<option value="file2">github.com/lucmq/go-shelve/sdb/fs_unix.go (100.0%)</option>
+				<option value="file2">github.com/lucmq/go-shelve/sdb/fs.go (92.4%)</option>
 				
-				<option value="file3">github.com/lucmq/go-shelve/sdb/init.go (92.3%)</option>
+				<option value="file3">github.com/lucmq/go-shelve/sdb/fs_unix.go (100.0%)</option>
 				
-				<option value="file4">github.com/lucmq/go-shelve/sdb/internal/cache.go (100.0%)</option>
+				<option value="file4">github.com/lucmq/go-shelve/sdb/init.go (92.3%)</option>
 				
-				<option value="file5">github.com/lucmq/go-shelve/sdb/metadata.go (86.4%)</option>
+				<option value="file5">github.com/lucmq/go-shelve/sdb/internal/cache.go (100.0%)</option>
 				
-				<option value="file6">github.com/lucmq/go-shelve/sdb/option.go (100.0%)</option>
+				<option value="file6">github.com/lucmq/go-shelve/sdb/metadata.go (90.9%)</option>
 				
-				<option value="file7">github.com/lucmq/go-shelve/sdb/recover.go (81.8%)</option>
+				<option value="file7">github.com/lucmq/go-shelve/sdb/option.go (100.0%)</option>
 				
-				<option value="file8">github.com/lucmq/go-shelve/shelve/codec.go (100.0%)</option>
+				<option value="file8">github.com/lucmq/go-shelve/sdb/recover.go (81.8%)</option>
 				
-				<option value="file9">github.com/lucmq/go-shelve/shelve/shelf.go (100.0%)</option>
+				<option value="file9">github.com/lucmq/go-shelve/shelve/codec.go (100.0%)</option>
+				
+				<option value="file10">github.com/lucmq/go-shelve/shelve/shelf.go (100.0%)</option>
 				
 				</select>
 			</div>
@@ -87,7 +89,259 @@
 		</div>
 		<div id="content">
 		
-		<pre class="file" id="file0" style="display: none">// Package sdb offers a simple key-value database that can be utilized with the
+		<pre class="file" id="file0" style="display: none">package main
+
+import (
+        "errors"
+        "flag"
+        "fmt"
+        "os"
+
+        "github.com/lucmq/go-shelve/shelve"
+)
+
+type Shelf = shelve.Shelf[string, string]
+
+var exitOnError = true
+var exit = os.Exit
+
+func main() <span class="cov8" title="1">{
+        if err := run(); err != nil </span><span class="cov8" title="1">{
+                _, _ = fmt.Fprintf(os.Stderr, "run failed: %v\n", err)
+                if exitOnError </span><span class="cov8" title="1">{
+                        exit(1)
+                }</span>
+        }
+}
+
+func run() error <span class="cov8" title="1">{
+        flag.Usage = printUsage
+
+        storePath := flag.String("path", ".store", "Path to the shelve store")
+        codecName := flag.String("codec", "json", "value serialization format: gob, json, or text")
+        flag.Parse()
+
+        args := flag.Args()
+        if len(args) &lt; 1 </span><span class="cov8" title="1">{
+                printUsage()
+                return nil
+        }</span>
+
+        <span class="cov8" title="1">command := args[0]
+        commandArgs := args[1:]
+
+        codec, err := getCodec(*codecName)
+        if err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("get codec: %w", err)
+        }</span>
+
+        // Open the shelve store
+        <span class="cov8" title="1">store, err := shelve.Open[string, string](
+                *storePath,
+                shelve.WithCodec(codec),
+        )
+        if err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("open store: %w", err)
+        }</span>
+        <span class="cov8" title="1">defer store.Close()
+
+        // Execute the appropriate command
+        switch command </span>{
+        case "put":<span class="cov8" title="1">
+                return handlePut(store, commandArgs)</span>
+        case "get":<span class="cov8" title="1">
+                return handleGet(store, commandArgs)</span>
+        case "has":<span class="cov8" title="1">
+                return handleHas(store, commandArgs)</span>
+        case "delete":<span class="cov8" title="1">
+                return handleDelete(store, commandArgs)</span>
+        case "len":<span class="cov8" title="1">
+                return handleLen(store)</span>
+        case "items":<span class="cov8" title="1">
+                return handleItems(store, "items", commandArgs)</span>
+        case "keys":<span class="cov8" title="1">
+                return handleItems(store, "keys", commandArgs)</span>
+        case "values":<span class="cov8" title="1">
+                return handleItems(store, "values", commandArgs)</span>
+        default:<span class="cov8" title="1">
+                return fmt.Errorf("unknown command: %s", command)</span>
+        }
+}
+
+func getCodec(name string) (shelve.Codec, error) <span class="cov8" title="1">{
+        switch name </span>{
+        case "gob":<span class="cov8" title="1">
+                return shelve.GobCodec(), nil</span>
+        case "json":<span class="cov8" title="1">
+                return shelve.JSONCodec(), nil</span>
+        case "text":<span class="cov8" title="1">
+                return shelve.TextCodec(), nil</span>
+        default:<span class="cov8" title="1">
+                return nil, fmt.Errorf("unsupported codec: %s", name)</span>
+        }
+}
+
+// Put key-value pairs.
+func handlePut(store *Shelf, args []string) error <span class="cov8" title="1">{
+        if len(args) &lt; 2 || len(args)%2 != 0 </span><span class="cov8" title="1">{
+                return errors.New("usage: shelve put &lt;key&gt; &lt;value&gt; [&lt;key&gt; &lt;value&gt; ...]")
+        }</span>
+
+        <span class="cov8" title="1">for i := 0; i &lt; len(args); i += 2 </span><span class="cov8" title="1">{
+                key := args[i]
+                value := args[i+1]
+
+                if err := store.Put(key, value); err != nil </span><span class="cov8" title="1">{
+                        return fmt.Errorf("put key-value pair (%s, %s): %w", key, value, err)
+                }</span>
+        }
+        <span class="cov8" title="1">fmt.Println("OK")
+        return nil</span>
+}
+
+// Get value by key.
+func handleGet(store *Shelf, args []string) error <span class="cov8" title="1">{
+        if len(args) &lt; 1 </span><span class="cov8" title="1">{
+                return errors.New("usage: shelve get &lt;key&gt;")
+        }</span>
+
+        <span class="cov8" title="1">key := args[0]
+        value, _, err := store.Get(key)
+        if err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("get key: %w", err)
+        }</span>
+
+        <span class="cov8" title="1">fmt.Println(value)
+        return nil</span>
+}
+
+// Check if a key exists.
+func handleHas(store *Shelf, args []string) error <span class="cov8" title="1">{
+        if len(args) &lt; 1 </span><span class="cov8" title="1">{
+                return errors.New("usage: shelve has &lt;key&gt;")
+        }</span>
+
+        <span class="cov8" title="1">key := args[0]
+        ok, err := store.Has(key)
+        if err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("check key existence: %w", err)
+        }</span>
+
+        <span class="cov8" title="1">if ok </span><span class="cov8" title="1">{
+                fmt.Println("true")
+        }</span> else<span class="cov8" title="1"> {
+                fmt.Println("false")
+        }</span>
+        <span class="cov8" title="1">return nil</span>
+}
+
+// Delete a key.
+func handleDelete(store *Shelf, args []string) error <span class="cov8" title="1">{
+        if len(args) &lt; 1 </span><span class="cov8" title="1">{
+                return errors.New("usage: shelve delete &lt;key&gt;")
+        }</span>
+
+        <span class="cov8" title="1">key := args[0]
+        if err := store.Delete(key); err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("delete key: %w", err)
+        }</span>
+
+        <span class="cov8" title="1">fmt.Println("OK")
+        return nil</span>
+}
+
+// Get total number of keys.
+func handleLen(store *Shelf) error <span class="cov8" title="1">{
+        count := store.Len()
+        if count == -1 </span><span class="cov8" title="1">{
+                return errors.New("failed to get length")
+        }</span>
+
+        <span class="cov8" title="1">fmt.Println(count)
+        return nil</span>
+}
+
+// List items, keys, or values with optional filters.
+func handleItems(store *Shelf, mode string, args []string) error <span class="cov8" title="1">{
+        fs := flag.NewFlagSet(mode, flag.ContinueOnError)
+        start := fs.String("start", "", "Start key (inclusive)")
+        end := fs.String("end", "", "End key (exclusive)")
+        limit := fs.Int("limit", shelve.All, "Maximum number of items")
+
+        if err := fs.Parse(args); err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("parse flags: %w", err)
+        }</span>
+
+        <span class="cov8" title="1">switch mode </span>{
+        case "items":<span class="cov8" title="1">
+                return printItems(store, start, end, *limit)</span>
+        case "keys":<span class="cov8" title="1">
+                return printKeys(store, start, end, *limit)</span>
+        case "values":<span class="cov8" title="1">
+                return printValues(store, start, end, *limit)</span>
+        default:<span class="cov8" title="1">
+                return fmt.Errorf("invalid mode: %s", mode)</span>
+        }
+}
+
+// Helper: Print key-value pairs.
+func printItems(store *Shelf, start, end *string, limit int) error <span class="cov8" title="1">{
+        return store.Items(start, limit, shelve.Asc, func(key, value string) (bool, error) </span><span class="cov8" title="1">{
+                if *end != "" &amp;&amp; key &gt;= *end </span><span class="cov8" title="1">{
+                        return false, nil
+                }</span>
+                <span class="cov8" title="1">fmt.Println(key, value)
+                return true, nil</span>
+        })
+}
+
+// Helper: Print keys only.
+func printKeys(store *Shelf, start, end *string, limit int) error <span class="cov8" title="1">{
+        return store.Keys(start, limit, shelve.Asc, func(key, _ string) (bool, error) </span><span class="cov8" title="1">{
+                if *end != "" &amp;&amp; key &gt;= *end </span><span class="cov8" title="1">{
+                        return false, nil
+                }</span>
+                <span class="cov8" title="1">fmt.Println(key)
+                return true, nil</span>
+        })
+}
+
+// Helper: Print values only.
+func printValues(store *Shelf, start, end *string, limit int) error <span class="cov8" title="1">{
+        return store.Items(start, limit, shelve.Asc, func(key, value string) (bool, error) </span><span class="cov8" title="1">{
+                if *end != "" &amp;&amp; key &gt;= *end </span><span class="cov8" title="1">{
+                        return false, nil
+                }</span>
+                <span class="cov8" title="1">fmt.Println(value)
+                return true, nil</span>
+        })
+}
+
+func printUsage() <span class="cov8" title="1">{
+        fmt.Println(`shelve is a CLI tool for managing a shelve key-value store.
+
+Usage:
+
+    shelve [options] &lt;command&gt; [arguments]
+
+The commands are:
+
+    put         store one or more key-value pairs
+    get         retrieve the value of a key
+    has         check if a key exists
+    delete      remove a key
+    len         count total keys in the store
+    items       list key-value pairs
+    keys        list only the keys
+    values      list only the values
+
+Options:
+ `)
+        flag.PrintDefaults()
+}</span>
+</pre>
+		
+		<pre class="file" id="file1" style="display: none">// Package sdb offers a simple key-value database that can be utilized with the
 // go-shelve project.
 //
 // It should be suitable for a wide range of applications, but the driver
@@ -382,7 +636,7 @@ func (db *DB) Put(key, value []byte) error <span class="cov8" title="1">{
         <span class="cov8" title="1">db.mu.Lock()
         defer db.mu.Unlock()
 
-        if db.closed </span><span class="cov8" title="1">{
+        if db.closed </span><span class="cov0" title="0">{
                 return ErrDatabaseClosed
         }</span>
 
@@ -612,7 +866,7 @@ func syncMetadata(db *DB) <span class="cov8" title="1">{
 }
 </pre>
 		
-		<pre class="file" id="file1" style="display: none">package sdb
+		<pre class="file" id="file2" style="display: none">package sdb
 
 import (
         "errors"
@@ -798,7 +1052,7 @@ func syncFile(path string) error <span class="cov8" title="1">{
 }
 </pre>
 		
-		<pre class="file" id="file2" style="display: none">//go:build !windows
+		<pre class="file" id="file3" style="display: none">//go:build !windows
 // +build !windows
 
 package sdb
@@ -813,7 +1067,7 @@ func renameFile(oldpath, newpath string) error <span class="cov8" title="1">{
 }</span>
 </pre>
 		
-		<pre class="file" id="file3" style="display: none">package sdb
+		<pre class="file" id="file4" style="display: none">package sdb
 
 import (
         "fmt"
@@ -884,7 +1138,7 @@ func sanityCheck(db *DB) error <span class="cov8" title="1">{
 }
 </pre>
 		
-		<pre class="file" id="file4" style="display: none">package internal
+		<pre class="file" id="file5" style="display: none">package internal
 
 // TKey is the key type used by the cache.
 type TKey = string
@@ -1067,7 +1321,7 @@ func (c *randomCache[TValue]) Delete(key TKey) <span class="cov8" title="1">{
 }</span>
 </pre>
 		
-		<pre class="file" id="file5" style="display: none">package sdb
+		<pre class="file" id="file6" style="display: none">package sdb
 
 import (
         "bytes"
@@ -1107,7 +1361,7 @@ func (m *metadata) Validate() error <span class="cov8" title="1">{
 
 func (m *metadata) Load(path string) error <span class="cov8" title="1">{
         data, err := os.ReadFile(filepath.Join(path, m.FilePath()))
-        if err != nil </span><span class="cov0" title="0">{
+        if err != nil </span><span class="cov8" title="1">{
                 return fmt.Errorf("read file: %w", err)
         }</span>
         <span class="cov8" title="1">return m.Decode(data)</span>
@@ -1142,7 +1396,7 @@ func (m *metadata) Decode(data []byte) error <span class="cov8" title="1">{
 }</span>
 </pre>
 		
-		<pre class="file" id="file6" style="display: none">package sdb
+		<pre class="file" id="file7" style="display: none">package sdb
 
 import "github.com/lucmq/go-shelve/sdb/internal"
 
@@ -1167,7 +1421,7 @@ func WithSynchronousWrites(sync bool) Option <span class="cov8" title="1">{
 }
 </pre>
 		
-		<pre class="file" id="file7" style="display: none">package sdb
+		<pre class="file" id="file8" style="display: none">package sdb
 
 import (
         "fmt"
@@ -1209,13 +1463,16 @@ func countItems(path string) (uint64, error) <span class="cov8" title="1">{
 }</span>
 </pre>
 		
-		<pre class="file" id="file8" style="display: none">package shelve
+		<pre class="file" id="file9" style="display: none">package shelve
 
 import (
         "bytes"
+        "encoding"
         "encoding/gob"
+        "encoding/hex"
         "encoding/json"
         "fmt"
+        "reflect"
         "strconv"
 )
 
@@ -1223,9 +1480,9 @@ import (
 //
 // The go-shelve module natively supports the following codecs:
 //   - [GobCodec]: Returns a Codec for the [gob] format.
-//   - [JSONCodec]: Returns a Codec for the JSON format.
-//   - [StringCodec]: Returns a Codec for values that can be represented as
-//     strings.
+//   - [JSONCodec]: Returns a Codec for the [json] format.
+//   - [TextCodec]: Returns a Codec for values that can be represented as
+//     plain text.
 //
 // Additional codecs are provided by the packages in [driver/encoding].
 //
@@ -1249,8 +1506,8 @@ func GobCodec() Codec <span class="cov8" title="1">{ return gobCodec{} }</span>
 // JSONCodec Returns a Codec for the JSON format.
 func JSONCodec() Codec <span class="cov8" title="1">{ return jsonCodec{} }</span>
 
-// StringCodec Returns a Codec for values that can be represented as strings.
-func StringCodec() Codec <span class="cov8" title="1">{ return stringCodec{} }</span>
+// TextCodec Returns a Codec for values that can be represented as plain text.
+func TextCodec() Codec <span class="cov8" title="1">{ return textCodec{} }</span>
 
 // Gob Codec
 
@@ -1287,50 +1544,161 @@ func (jsonCodec) Decode(data []byte, value any) error <span class="cov8" title="
         return json.Unmarshal(data, value)
 }</span>
 
-// String Codec
+// Text Codec
 
-type stringCodec struct{}
+// textCodec encodes scalar values, fixed-size byte arrays, and types that
+// implement encoding.TextMarshaler.
+// It supports strings, booleans, integers, floats, and [N]byte arrays (encoded
+// as hex).
+type textCodec struct{}
 
-func (stringCodec) Encode(value any) ([]byte, error) <span class="cov8" title="1">{
+func (textCodec) Encode(value any) ([]byte, error) <span class="cov8" title="1">{
         switch v := value.(type) </span>{
         case string:<span class="cov8" title="1">
                 return []byte(v), nil</span>
         case int:<span class="cov8" title="1">
                 return []byte(strconv.Itoa(v)), nil</span>
+        case int8:<span class="cov8" title="1">
+                return []byte(strconv.FormatInt(int64(v), 10)), nil</span>
+        case int16:<span class="cov8" title="1">
+                return []byte(strconv.FormatInt(int64(v), 10)), nil</span>
+        case int32:<span class="cov8" title="1">
+                return []byte(strconv.FormatInt(int64(v), 10)), nil</span>
         case int64:<span class="cov8" title="1">
                 return []byte(strconv.FormatInt(v, 10)), nil</span>
+        case uint:<span class="cov8" title="1">
+                return []byte(strconv.FormatUint(uint64(v), 10)), nil</span>
+        case uint8:<span class="cov8" title="1">
+                return []byte(strconv.FormatUint(uint64(v), 10)), nil</span>
+        case uint16:<span class="cov8" title="1">
+                return []byte(strconv.FormatUint(uint64(v), 10)), nil</span>
+        case uint32:<span class="cov8" title="1">
+                return []byte(strconv.FormatUint(uint64(v), 10)), nil</span>
         case uint64:<span class="cov8" title="1">
                 return []byte(strconv.FormatUint(v, 10)), nil</span>
+        case float32:<span class="cov8" title="1">
+                return []byte(strconv.FormatFloat(float64(v), 'g', -1, 32)), nil</span>
+        case float64:<span class="cov8" title="1">
+                return []byte(strconv.FormatFloat(v, 'g', -1, 64)), nil</span>
+        case bool:<span class="cov8" title="1">
+                return []byte(strconv.FormatBool(v)), nil</span>
+        case encoding.TextMarshaler:<span class="cov8" title="1">
+                return v.MarshalText()</span>
         default:<span class="cov8" title="1">
-                return []byte(fmt.Sprintf("%v", value)), nil</span>
+                if encoded, ok := encodeFixedByteArray(value); ok </span><span class="cov8" title="1">{
+                        return encoded, nil
+                }</span>
+                <span class="cov8" title="1">return nil, fmt.Errorf("textCodec: unsupported type %T", value)</span>
         }
 }
 
-func (stringCodec) Decode(data []byte, value any) error <span class="cov8" title="1">{
+func (textCodec) Decode(data []byte, value any) error <span class="cov8" title="1">{
+        str := string(data)
+
         switch v := value.(type) </span>{
         case *string:<span class="cov8" title="1">
-                *v = string(data)
+                *v = str
                 return nil</span>
         case *int:<span class="cov8" title="1">
-                i, err := strconv.Atoi(string(data))
+                i, err := strconv.Atoi(str)
                 *v = i
+                return err</span>
+        case *int8:<span class="cov8" title="1">
+                i, err := strconv.ParseInt(str, 10, 8)
+                *v = int8(i)
+                return err</span>
+        case *int16:<span class="cov8" title="1">
+                i, err := strconv.ParseInt(str, 10, 16)
+                *v = int16(i)
+                return err</span>
+        case *int32:<span class="cov8" title="1">
+                i, err := strconv.ParseInt(str, 10, 32)
+                *v = int32(i)
                 return err</span>
         case *int64:<span class="cov8" title="1">
-                i, err := strconv.ParseInt(string(data), 10, 64)
+                i, err := strconv.ParseInt(str, 10, 64)
                 *v = i
                 return err</span>
+        case *uint:<span class="cov8" title="1">
+                u, err := strconv.ParseUint(str, 10, 0)
+                *v = uint(u)
+                return err</span>
+        case *uint8:<span class="cov8" title="1">
+                u, err := strconv.ParseUint(str, 10, 8)
+                *v = uint8(u)
+                return err</span>
+        case *uint16:<span class="cov8" title="1">
+                u, err := strconv.ParseUint(str, 10, 16)
+                *v = uint16(u)
+                return err</span>
+        case *uint32:<span class="cov8" title="1">
+                u, err := strconv.ParseUint(str, 10, 32)
+                *v = uint32(u)
+                return err</span>
         case *uint64:<span class="cov8" title="1">
-                u, err := strconv.ParseUint(string(data), 10, 64)
+                u, err := strconv.ParseUint(str, 10, 64)
                 *v = u
                 return err</span>
-        default:<span class="cov8" title="1">
-                _, err := fmt.Sscanf(string(data), "%v", value)
+        case *float32:<span class="cov8" title="1">
+                f, err := strconv.ParseFloat(str, 32)
+                *v = float32(f)
                 return err</span>
+        case *float64:<span class="cov8" title="1">
+                f, err := strconv.ParseFloat(str, 64)
+                *v = f
+                return err</span>
+        case *bool:<span class="cov8" title="1">
+                b, err := strconv.ParseBool(str)
+                *v = b
+                return err</span>
+        default:<span class="cov8" title="1">
+                if u, ok := value.(encoding.TextUnmarshaler); ok </span><span class="cov8" title="1">{
+                        return u.UnmarshalText(data)
+                }</span>
+                <span class="cov8" title="1">if err := decodeFixedByteArray(data, value); err == nil </span><span class="cov8" title="1">{
+                        return nil
+                }</span>
+                <span class="cov8" title="1">return fmt.Errorf("textCodec: unsupported decode target %T", value)</span>
         }
+}
+
+func encodeFixedByteArray(v any) ([]byte, bool) <span class="cov8" title="1">{
+        val := reflect.ValueOf(v)
+        if val.Kind() == reflect.Array &amp;&amp; val.Type().Elem().Kind() == reflect.Uint8 </span><span class="cov8" title="1">{
+                n := val.Len()
+                buf := make([]byte, n)
+                for i := 0; i &lt; n; i++ </span><span class="cov8" title="1">{
+                        buf[i] = byte(val.Index(i).Uint())
+                }</span>
+                <span class="cov8" title="1">return []byte(hex.EncodeToString(buf)), true</span>
+        }
+        <span class="cov8" title="1">return nil, false</span>
+}
+
+func decodeFixedByteArray(data []byte, out any) error <span class="cov8" title="1">{
+        val := reflect.ValueOf(out)
+        if val.Kind() != reflect.Ptr || val.Elem().Kind() != reflect.Array || val.Elem().Type().Elem().Kind() != reflect.Uint8 </span><span class="cov8" title="1">{
+                return fmt.Errorf("unsupported decode target: %T", out)
+        }</span>
+
+        <span class="cov8" title="1">arr := val.Elem()
+        expectedLen := arr.Len()
+        decoded, err := hex.DecodeString(string(data))
+        if err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("hex decode failed: %w", err)
+        }</span>
+        <span class="cov8" title="1">if len(decoded) != expectedLen </span><span class="cov8" title="1">{
+                return fmt.Errorf("invalid hex length: got %d bytes, want %d", len(decoded), expectedLen)
+        }</span>
+
+        <span class="cov8" title="1">for i := 0; i &lt; expectedLen; i++ </span><span class="cov8" title="1">{
+                arr.Index(i).SetUint(uint64(decoded[i]))
+        }</span>
+        <span class="cov8" title="1">return nil</span>
 }
 </pre>
 		
-		<pre class="file" id="file9" style="display: none">// Package shelve provides a persistent, map-like object called Shelf. It lets you
+		<pre class="file" id="file10" style="display: none">// Package shelve provides a persistent, map-like object called Shelf. It lets you
 // store and retrieve Go objects directly, with the serialization and storage handled
 // automatically by the Shelf. Additionally, you can customize the underlying
 // key-value storage and serialization codec to better suit your application's needs.
@@ -1338,7 +1706,7 @@ func (stringCodec) Decode(data []byte, value any) error <span class="cov8" title
 // This package is inspired by the `shelve` module from the Python standard library
 // and aims to provide a similar set of functionalities.
 //
-// By default, a Shelf serializes data using the Gob format and stores it using `sdb`
+// By default, a Shelf serializes data using the JSON format and stores it using `sdb`
 // (for "shelve-db"), a simple key-value storage created for this project. This
 // database should be good enough for a broad range of applications, but the modules
 // in [go-shelve/driver] provide additional options for configuring the `Shelf` with
@@ -1348,7 +1716,9 @@ func (stringCodec) Decode(data []byte, value any) error <span class="cov8" title
 package shelve
 
 import (
+        "encoding"
         "fmt"
+        "reflect"
 
         "github.com/lucmq/go-shelve/sdb"
 )
@@ -1378,16 +1748,14 @@ type Yield[K, V any] func(key K, value V) (bool, error)
 //
 // Stored values can be of arbitrary types, but the keys must be comparable.
 //
-// The values are encoded as [Gob], and keys, if they are strings or integers,
-// are encoded as strings. Otherwise, they will also be encoded as Gob.
+// By default, values are encoded using the JSON codec, and keys using the
+// TextCodec.
 //
 // For storage, the underlying database is an instance of the [sdb.DB]
 // ("shelve-db") key-value store.
 //
 // The underlying storage and codec Shelf uses can be configured with the
 // [Option] functions.
-//
-// [Gob]: https://pkg.go.dev/encoding/gob
 type Shelf[K comparable, V any] struct {
         db       DB
         codec    Codec
@@ -1419,8 +1787,8 @@ func WithDatabase(db DB) Option <span class="cov8" title="1">{
         }</span>
 }
 
-// WithCodec specifies the Codec to use. By default, a codec for the Gob format
-// from the standard library ([encoding/gob]) is used.
+// WithCodec specifies the Codec to use. By default, a codec for the JSON format
+// is used.
 //
 // Additional Codecs can be found in the packages in [driver/encoding].
 //
@@ -1432,9 +1800,10 @@ func WithCodec(c Codec) Option <span class="cov8" title="1">{
         }</span>
 }
 
-// WithKeyCodec specifies the Codec to use with keys. By default, if the key is
-// a string or an integer type (both signed and unsigned), the [StringCodec] is
-// used. Otherwise, keys are encoded as Gob ([encoding/gob]).
+// WithKeyCodec specifies the Codec to use for encoding keys.
+// By default, keys of type string, boolean, integer (signed or unsigned),
+// float, [N]byte arrays (e.g., [12]byte), or types that implement
+// [encoding.TextMarshaler] are encoded using [TextCodec].
 //
 // Additional Codecs can be found in the packages in [driver/encoding].
 //
@@ -1457,9 +1826,14 @@ func Open[K comparable, V any](path string, opts ...Option) (
         error,
 ) <span class="cov8" title="1">{
         var k K
-        o := options{
-                Codec:    GobCodec(),
-                KeyCodec: defaultKeyCodec(k),
+        keyCodec, err := defaultKeyCodec(k)
+        if err != nil </span><span class="cov8" title="1">{
+                return nil, err
+        }</span>
+
+        <span class="cov8" title="1">o := options{
+                Codec:    JSONCodec(),
+                KeyCodec: keyCodec,
         }
         for _, option := range opts </span><span class="cov8" title="1">{
                 option(&amp;o)
@@ -1681,16 +2055,27 @@ func (s *Shelf[K, V]) iterate(
 
 // Helpers
 
-func defaultKeyCodec(key any) Codec <span class="cov8" title="1">{
+func defaultKeyCodec(key any) (Codec, error) <span class="cov8" title="1">{
         switch key.(type) </span>{
-        case int8, int16, int32, int64, int:<span class="cov8" title="1">
-                return StringCodec()</span>
-        case uint8, uint16, uint32, uint64, uint:<span class="cov8" title="1">
-                return StringCodec()</span>
-        case string:<span class="cov8" title="1">
-                return StringCodec()</span>
+        case string,
+                bool,
+                int, int8, int16, int32, int64,
+                uint, uint8, uint16, uint32, uint64,
+                float32, float64:<span class="cov8" title="1">
+                return TextCodec(), nil</span>
         default:<span class="cov8" title="1">
-                return GobCodec()</span>
+                // Support TextMarshaler types
+                if _, ok := key.(encoding.TextMarshaler); ok </span><span class="cov8" title="1">{
+                        return TextCodec(), nil
+                }</span>
+
+                // Handle [N]byte arrays via reflection
+                <span class="cov8" title="1">val := reflect.ValueOf(key)
+                if val.Kind() == reflect.Array &amp;&amp; val.Type().Elem().Kind() == reflect.Uint8 </span><span class="cov8" title="1">{
+                        return TextCodec(), nil
+                }</span>
+
+                <span class="cov8" title="1">return nil, fmt.Errorf("unsupported key type %T: must explicitly set a key codec", key)</span>
         }
 }
 </pre>
