@@ -57,7 +57,7 @@
 				
 				<option value="file0">github.com/lucmq/go-shelve/cmd/shelve/main.go (100.0%)</option>
 				
-				<option value="file1">github.com/lucmq/go-shelve/sdb/db.go (99.3%)</option>
+				<option value="file1">github.com/lucmq/go-shelve/sdb/db.go (98.6%)</option>
 				
 				<option value="file2">github.com/lucmq/go-shelve/sdb/fs.go (92.4%)</option>
 				
@@ -636,7 +636,7 @@ func (db *DB) Put(key, value []byte) error <span class="cov8" title="1">{
         <span class="cov8" title="1">db.mu.Lock()
         defer db.mu.Unlock()
 
-        if db.closed </span><span class="cov8" title="1">{
+        if db.closed </span><span class="cov0" title="0">{
                 return ErrDatabaseClosed
         }</span>
 
