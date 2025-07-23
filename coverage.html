@@ -636,7 +636,7 @@ func (db *DB) Put(key, value []byte) error <span class="cov8" title="1">{
         <span class="cov8" title="1">db.mu.Lock()
         defer db.mu.Unlock()
 
-        if db.closed </span><span class="cov8" title="1">{
+        if db.closed </span><span class="cov0" title="0">{
                 return ErrDatabaseClosed
         }</span>
 
@@ -779,7 +779,7 @@ func handlePathWithLock(
 
         // Read from the disk.
         <span class="cov8" title="1">v, err := os.ReadFile(path)
-        if errors.Is(err, os.ErrNotExist) </span><span class="cov0" title="0">{
+        if errors.Is(err, os.ErrNotExist) </span><span class="cov8" title="1">{
                 // Deleted while iterating? Ignore.
                 return true, nil
         }</span>
