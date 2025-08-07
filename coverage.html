@@ -57,25 +57,27 @@
 				
 				<option value="file0">github.com/lucmq/go-shelve/cmd/shelve/main.go (100.0%)</option>
 				
-				<option value="file1">github.com/lucmq/go-shelve/sdb/db.go (99.3%)</option>
+				<option value="file1">github.com/lucmq/go-shelve/sdb/db.go (100.0%)</option>
 				
-				<option value="file2">github.com/lucmq/go-shelve/sdb/fs.go (92.4%)</option>
+				<option value="file2">github.com/lucmq/go-shelve/sdb/fs.go (100.0%)</option>
 				
 				<option value="file3">github.com/lucmq/go-shelve/sdb/fs_unix.go (100.0%)</option>
 				
-				<option value="file4">github.com/lucmq/go-shelve/sdb/init.go (92.3%)</option>
+				<option value="file4">github.com/lucmq/go-shelve/sdb/init.go (100.0%)</option>
 				
 				<option value="file5">github.com/lucmq/go-shelve/sdb/internal/cache.go (100.0%)</option>
 				
-				<option value="file6">github.com/lucmq/go-shelve/sdb/metadata.go (90.9%)</option>
+				<option value="file6">github.com/lucmq/go-shelve/sdb/metadata.go (100.0%)</option>
 				
 				<option value="file7">github.com/lucmq/go-shelve/sdb/option.go (100.0%)</option>
 				
-				<option value="file8">github.com/lucmq/go-shelve/sdb/recover.go (81.8%)</option>
+				<option value="file8">github.com/lucmq/go-shelve/sdb/recover.go (100.0%)</option>
 				
-				<option value="file9">github.com/lucmq/go-shelve/shelve/codec.go (100.0%)</option>
+				<option value="file9">github.com/lucmq/go-shelve/sdb/shard.go (100.0%)</option>
 				
-				<option value="file10">github.com/lucmq/go-shelve/shelve/shelf.go (100.0%)</option>
+				<option value="file10">github.com/lucmq/go-shelve/shelve/codec.go (100.0%)</option>
+				
+				<option value="file11">github.com/lucmq/go-shelve/shelve/shelf.go (100.0%)</option>
 				
 				</select>
 			</div>
@@ -412,12 +414,26 @@ import (
         "encoding/base32"
         "errors"
         "fmt"
+        "io/fs"
         "os"
         "path/filepath"
         "sync"
         "time"
+        "unsafe"
 
         "github.com/lucmq/go-shelve/sdb/internal"
+)
+
+const (
+        // Asc and Desc can be used with the DB.Items method to make the
+        // iteration order ascending or descending respectively.
+        //
+        // They are just syntactic sugar to make the iteration order more
+        // explicit.
+        Asc = 1
+
+        // Desc is the opposite of Asc.
+        Desc = -1
 )
 
 const (
@@ -436,9 +452,10 @@ const (
 const (
         dataDirectory     = "data"
         metadataDirectory = "meta"
+        metadataFilename  = "meta.gob"
 )
 
-const version = 1
+const version = "1.2"
 
 var (
         // ErrKeyTooLarge is returned when a key exceeds the maximum length.
@@ -458,22 +475,27 @@ type Yield = func(key, value []byte) (bool, error)
 //
 // A DB is safe for concurrent use by multiple goroutines.
 type DB struct {
-        mu       sync.RWMutex
-        path     string
-        metadata metadata
-        cache    internal.Cache[cacheEntry]
-        closed   bool
+        mu            sync.RWMutex
+        path          string
+        metadata      metadata
+        metadataStore *metadataStore
+        shards        []shard
+        cache         internal.Cache[cacheEntry]
+        fs            fileSystem
+        closed        bool
 
         // Controls the background sync loop.
         done chan struct{}
         wg   sync.WaitGroup
 
-        syncWrites bool
+        maxFilesPerShard int64
+        syncWrites       bool
 
         // autoSync enables the background sync loop. Can be removed if a WAL
         // is adopted for consistency, since the WAL would handle the sync
         // loop unnecessary.
-        autoSync bool
+        autoSync     bool
+        syncInterval time.Duration
 }
 
 // cacheEntry represents an entry in the cache.
@@ -485,12 +507,16 @@ type cacheEntry = []byte
 // Client applications must call DB.Close() when done with the database.
 func Open(path string, options ...Option) (*DB, error) <span class="cov8" title="1">{
         db := DB{
-                path:       path,
-                metadata:   makeMetadata(),
-                cache:      internal.NewCache[cacheEntry](-1),
-                done:       make(chan struct{}),
-                syncWrites: false,
-                autoSync:   true,
+                path:             path,
+                metadata:         makeMetadata(),
+                shards:           []shard{{maxKey: sentinelDir}},
+                cache:            internal.NewCache[cacheEntry](-1),
+                fs:               &amp;osFS{},
+                done:             make(chan struct{}),
+                maxFilesPerShard: defaultMaxFilesPerShard,
+                syncWrites:       false,
+                autoSync:         true,
+                syncInterval:     metadataSyncInterval,
         }
 
         // Apply options.
@@ -498,8 +524,7 @@ func Open(path string, options ...Option) (*DB, error) <span class="cov8" title=
                 option(&amp;db)
         }</span>
 
-        <span class="cov8" title="1">err := initializeDatabase(&amp;db)
-        if err != nil </span><span class="cov8" title="1">{
+        <span class="cov8" title="1">if err := initializeDatabase(&amp;db); err != nil </span><span class="cov8" title="1">{
                 return nil, fmt.Errorf("initialize database: %w", err)
         }</span>
 
@@ -582,12 +607,14 @@ func (db *DB) Has(key []byte) (bool, error) <span class="cov8" title="1">{
                 return false, ErrDatabaseClosed
         }</span>
 
-        <span class="cov8" title="1">_, ok := db.cache.Get(string(key))
+        <span class="cov8" title="1">_, ok := cacheGet(db, key)
         if ok </span><span class="cov8" title="1">{
                 return true, nil
         }</span>
 
-        <span class="cov8" title="1">_, err := os.Stat(keyPath(db, key))
+        <span class="cov8" title="1">path, _ := keyPath(db, key)
+
+        _, err := fs.Stat(db.fs, path)
         if err != nil &amp;&amp; !os.IsNotExist(err) </span><span class="cov8" title="1">{
                 return false, fmt.Errorf("stat: %w", err)
         }</span>
@@ -605,12 +632,14 @@ func (db *DB) Get(key []byte) ([]byte, error) <span class="cov8" title="1">{
                 return nil, ErrDatabaseClosed
         }</span>
 
-        <span class="cov8" title="1">v, ok := db.cache.Get(string(key))
+        <span class="cov8" title="1">v, ok := cacheGet(db, key)
         if ok </span><span class="cov8" title="1">{
                 return v, nil
         }</span>
 
-        <span class="cov8" title="1">value, err := os.ReadFile(keyPath(db, key))
+        <span class="cov8" title="1">path, _ := keyPath(db, key)
+
+        value, err := fs.ReadFile(db.fs, path)
         if err != nil &amp;&amp; !os.IsNotExist(err) </span><span class="cov8" title="1">{
                 return nil, fmt.Errorf("read file: %w", err)
         }</span>
@@ -640,23 +669,33 @@ func (db *DB) Put(key, value []byte) error <span class="cov8" title="1">{
                 return ErrDatabaseClosed
         }</span>
 
-        <span class="cov8" title="1">updated, err := putPath(db, keyPath(db, key), value)
+        <span class="cov8" title="1">path, shardID := keyPath(db, key)
+        sh := &amp;db.shards[shardID]
+
+        updated, err := putPath(db, path, value)
         if err != nil </span><span class="cov8" title="1">{
                 return fmt.Errorf("put path: %w", err)
         }</span>
 
         <span class="cov8" title="1">if !updated </span><span class="cov8" title="1">{
+                sh.count++
                 db.metadata.TotalEntries++
         }</span>
         <span class="cov8" title="1">db.metadata.Generation++
 
+        if int64(sh.count) &gt; db.maxFilesPerShard </span><span class="cov8" title="1">{
+                if err = db.splitShard(shardID); err != nil </span><span class="cov8" title="1">{
+                        return fmt.Errorf("split shard: %w", err)
+                }</span>
+        }
+
         // Cache aside
-        db.cache.Put(string(key), value)
+        <span class="cov8" title="1">db.cache.Put(string(key), value)
         return nil</span>
 }
 
 func putPath(db *DB, path string, value []byte) (updated bool, err error) <span class="cov8" title="1">{
-        _, err = os.Stat(path)
+        _, err = fs.Stat(db.fs, path)
         if err != nil &amp;&amp; !os.IsNotExist(err) </span><span class="cov8" title="1">{
                 return false, fmt.Errorf("stat: %w", err)
         }</span>
@@ -664,7 +703,7 @@ func putPath(db *DB, path string, value []byte) (updated bool, err error) <span 
                 updated = true
         }</span>
 
-        <span class="cov8" title="1">writer := newAtomicWriter(db.syncWrites)
+        <span class="cov8" title="1">writer := newAtomicWriter(db.fs, db.syncWrites)
         err = writer.WriteFile(path, value, !updated)
         return updated, err</span>
 }
@@ -681,8 +720,11 @@ func (db *DB) Delete(key []byte) error <span class="cov8" title="1">{
                 return ErrDatabaseClosed
         }</span>
 
-        <span class="cov8" title="1">var deleted bool
-        err := os.Remove(keyPath(db, key))
+        <span class="cov8" title="1">path, shardID := keyPath(db, key)
+        sh := &amp;db.shards[shardID]
+
+        var deleted bool
+        err := db.fs.Remove(path)
         if err != nil &amp;&amp; !os.IsNotExist(err) </span><span class="cov8" title="1">{
                 return fmt.Errorf("remove: %w", err)
         }</span>
@@ -691,6 +733,7 @@ func (db *DB) Delete(key []byte) error <span class="cov8" title="1">{
         }</span>
 
         <span class="cov8" title="1">if deleted </span><span class="cov8" title="1">{
+                sh.count--
                 db.metadata.TotalEntries--
         }</span>
         <span class="cov8" title="1">db.metadata.Generation++
@@ -702,8 +745,17 @@ func (db *DB) Delete(key []byte) error <span class="cov8" title="1">{
 // Items iterates over key-value pairs in the database, invoking fn(k, v)
 // for each pair. Iteration stops early if fn returns false.
 //
-// The start and order parameters are present for compatibility with the
-// shelve.DB interface but are currently unused.
+// start is the first key to include in the iteration (inclusive).
+// If start is nil or empty, iteration begins at the logical extremity
+// determined by order.
+//
+// order controls the traversal direction:
+//
+//        Asc  (value +1) – ascending lexical order
+//        Desc (value –1) – descending lexical order
+//
+// Keys are streamed in that order until Yield returns false or an
+// error occurs.
 //
 // This operation acquires a read lock each time a database record is read
 // and holds it for the duration of the fn callback. Implementations that
@@ -713,72 +765,67 @@ func (db *DB) Delete(key []byte) error <span class="cov8" title="1">{
 // The user-provided fn(k, v) must not modify the database within the same
 // goroutine as the iteration, as this would cause a deadlock.
 func (db *DB) Items(start []byte, order int, fn Yield) error <span class="cov8" title="1">{
-        _, _ = start, order
-
         db.mu.RLock()
-        if db.closed </span><span class="cov8" title="1">{
-                db.mu.RUnlock()
-                return ErrDatabaseClosed
-        }</span>
-        <span class="cov8" title="1">db.mu.RUnlock()
-
-        root := filepath.Join(db.path, dataDirectory)
-
-        if _, err := items(db, root, fn); err != nil </span><span class="cov8" title="1">{
-                return fmt.Errorf("walk data directory: %w", err)
-        }</span>
-        <span class="cov8" title="1">return nil</span>
-}
-
-func items(
-        db *DB,
-        root string,
-        fn func(key, value []byte) (bool, error),
-) (
-        count int,
-        err error,
-) <span class="cov8" title="1">{
-        err = readDir(root, func(name string) (bool, error) </span><span class="cov8" title="1">{
-                path := filepath.Join(root, name)
-                count++
-                return handlePathWithLock(db, path, fn)
-        }</span>)
-        <span class="cov8" title="1">return count, err</span>
-}
-
-func handlePathWithLock(
-        db *DB,
-        path string,
-        fn func(key, value []byte) (bool, error),
-) (bool, error) <span class="cov8" title="1">{
-        key, err := parseKey(path)
-        if err != nil </span><span class="cov8" title="1">{
-                return false, fmt.Errorf("parse key: %w", err)
-        }</span>
-
-        // Note: Hold the lock while the callback fn is being executed. Do not
-        // assume we can release it earlier (after the record read).
-        // This ensures that `fn` does not process stale data (i.e. the key-value pair
-        // will be the same on the database for as long as `fn` is running).
-        // However, notice that this will cause a deadlock if the code from `fn` tries to
-        // modify the database (i.e. Put or Delete, which write-acquire the mutex).
-        <span class="cov8" title="1">db.mu.RLock()
         defer db.mu.RUnlock()
 
         if db.closed </span><span class="cov8" title="1">{
-                return false, ErrDatabaseClosed
+                return ErrDatabaseClosed
+        }</span>
+
+        <span class="cov8" title="1">n := len(db.shards)
+        asc := order == Asc
+        encStart := encodeKey(start)
+
+        // Pick initial shard (Use the db.shards slice to prune the
+        // search space).
+        idx := 0
+        if len(start) != 0 </span><span class="cov8" title="1">{
+                idx = db.shardForKey(encStart)
+        }</span> else<span class="cov8" title="1"> if !asc </span><span class="cov8" title="1">{
+                idx = n - 1
+        }</span>
+
+        <span class="cov8" title="1">step := 1
+        stop := n
+        if !asc </span><span class="cov8" title="1">{
+                step = -1
+                stop = -1
+        }</span>
+
+        <span class="cov8" title="1">for k := idx; k != stop; k += step </span><span class="cov8" title="1">{
+                sh := db.shards[k]
+                dir := filepath.Join(db.path, dataDirectory, sh.maxKey)
+
+                keep, err := streamDir(db.fs, dir, encStart, order, func(filename string) (bool, error) </span><span class="cov8" title="1">{
+                        return handleFileWithLock(db, dir, filename, fn)
+                }</span>)
+                <span class="cov8" title="1">if err != nil </span><span class="cov8" title="1">{
+                        return err
+                }</span>
+                <span class="cov8" title="1">if !keep </span><span class="cov8" title="1">{
+                        return nil
+                }</span>
+        }
+
+        <span class="cov8" title="1">return nil</span>
+}
+
+func handleFileWithLock(db *DB, dir string, name string, fn Yield) (bool, error) <span class="cov8" title="1">{
+        key, err := decodeKey(name)
+        if err != nil </span><span class="cov8" title="1">{
+                return false, fmt.Errorf("decode key: %w", err)
         }</span>
 
         // Use the cache (but do not cache aside while iterating) because that would
         // result in a lot of cache turnover with keys that might not be needed to be
         // cached.
-        <span class="cov8" title="1">value, ok := db.cache.Get(string(key))
+        <span class="cov8" title="1">value, ok := cacheGet(db, key)
         if ok </span><span class="cov8" title="1">{
                 return fn(key, value)
         }</span>
 
         // Read from the disk.
-        <span class="cov8" title="1">v, err := os.ReadFile(path)
+        <span class="cov8" title="1">v, err := fs.ReadFile(db.fs, filepath.Join(dir, name))
         if errors.Is(err, os.ErrNotExist) </span><span class="cov8" title="1">{
                 // Deleted while iterating? Ignore.
                 return true, nil
@@ -792,14 +839,24 @@ func handlePathWithLock(
 
 // Helpers
 
-func keyPath(db *DB, key []byte) string <span class="cov8" title="1">{
-        base := base32.HexEncoding.EncodeToString(key)
-        return filepath.Join(db.path, dataDirectory, base)
+func keyPath(db *DB, key []byte) (path string, shardID int) <span class="cov8" title="1">{
+        base := encodeKey(key)
+        i := db.shardForKey(base)
+        dir := db.shardPath(i)
+        return filepath.Join(dir, base), i
 }</span>
 
-func parseKey(path string) ([]byte, error) <span class="cov8" title="1">{
-        base := filepath.Base(path)
-        return base32.HexEncoding.DecodeString(base)
+func encodeKey(key []byte) string <span class="cov8" title="1">{
+        return base32.HexEncoding.EncodeToString(key)
+}</span>
+
+func decodeKey(key string) ([]byte, error) <span class="cov8" title="1">{
+        return base32.HexEncoding.DecodeString(key)
+}</span>
+
+func cacheGet(db *DB, key []byte) (cacheEntry, bool) <span class="cov8" title="1">{
+        s := unsafe.String(&amp;key[0], len(key))
+        return db.cache.Get(s)
 }</span>
 
 // prepareForMutation ensures we have enough information saved in persistent
@@ -831,14 +888,14 @@ func prepareForMutation(db *DB) error <span class="cov8" title="1">{
         <span class="cov8" title="1">db.metadata.Generation = db.metadata.Checkpoint + 1
 
         // Sync the metadata
-        return db.metadata.Save(db.path)</span>
+        return db.metadataStore.Save(db.metadata)</span>
 }
 
 func syncInternal(db *DB) error <span class="cov8" title="1">{
         // Mark as consistent
         db.metadata.Checkpoint = db.metadata.Generation
 
-        return db.metadata.Save(db.path)
+        return db.metadataStore.Save(db.metadata)
 }</span>
 
 // syncMetadata periodically syncs the metadata to persistent storage.
@@ -850,12 +907,12 @@ func syncInternal(db *DB) error <span class="cov8" title="1">{
 func syncMetadata(db *DB) <span class="cov8" title="1">{
         defer db.wg.Done()
 
-        ticker := time.NewTicker(metadataSyncInterval)
+        ticker := time.NewTicker(db.syncInterval)
         defer ticker.Stop()
 
         for </span><span class="cov8" title="1">{
                 select </span>{
-                case &lt;-ticker.C:<span class="cov0" title="0">
+                case &lt;-ticker.C:<span class="cov8" title="1">
                         _ = db.Sync()</span>
 
                 case &lt;-db.done:<span class="cov8" title="1">
@@ -869,13 +926,14 @@ func syncMetadata(db *DB) <span class="cov8" title="1">{
 		<pre class="file" id="file2" style="display: none">package sdb
 
 import (
-        "errors"
         "fmt"
         "io"
+        "io/fs"
         "math/rand/v2"
         "os"
         "path/filepath"
         "runtime"
+        "sort"
         "time"
 )
 
@@ -885,22 +943,83 @@ var (
         defaultDirPermissions = os.FileMode(0700)
 )
 
+// fileSystem abstracts the subset of os/fs operations that SDB needs.
+//
+// Implementations are expected to wrap a concrete filesystem (e.g. the real
+// os filesystem, an in-memory mock, or an overlay that injects faults for
+// testing).  All methods MUST be safe for concurrent use by multiple
+// goroutines.
+//
+// Notes:
+//
+//   - Rename MUST be atomic: it should guarantee to either replace the target
+//     file entirely, or not change either the destination or the source.
+type fileSystem interface {
+        fs.FS
+
+        OpenFile(name string, flag int, perm fs.FileMode) (fs.File, error)
+        Remove(name string) error
+        Rename(oldpath, newpath string) error
+        MkdirAll(path string, perm fs.FileMode) error
+}
+
+// OS Filesystem
+
+// osFS is the implementation of fileSystem that delegates every call to the
+// standard library’s os package. The zero value is ready to use.
+type osFS struct{}
+
+// Compile-time interface check.
+var _ fileSystem = (*osFS)(nil)
+
+func (fs *osFS) Open(name string) (fs.File, error) <span class="cov8" title="1">{
+        return os.Open(name)
+}</span>
+
+func (fs *osFS) OpenFile(name string, flag int, perm fs.FileMode) (fs.File, error) <span class="cov8" title="1">{
+        return os.OpenFile(name, flag, perm)
+}</span>
+
+func (fs *osFS) Stat(name string) (fs.FileInfo, error) <span class="cov8" title="1">{
+        return os.Stat(name)
+}</span>
+
+func (fs *osFS) ReadFile(name string) ([]byte, error) <span class="cov8" title="1">{
+        return os.ReadFile(name)
+}</span>
+
+func (fs *osFS) Remove(name string) error <span class="cov8" title="1">{
+        return os.Remove(name)
+}</span>
+
+func (fs *osFS) Rename(oldpath, newpath string) error <span class="cov8" title="1">{
+        return renameFile(oldpath, newpath)
+}</span>
+
+func (fs *osFS) MkdirAll(path string, perm fs.FileMode) error <span class="cov8" title="1">{
+        return os.MkdirAll(path, perm)
+}</span>
+
+// Atomic Writer
+
 // The main object of atomicWrite is to protect against incomplete writes.
 // When used together with O_SYNC, atomicWrite also provides some additional
 // durability guarantees.
 type atomicWriter struct {
+        fs             fileSystem
         syncWrites     bool
         diskSectorSize int
         perm           os.FileMode
 }
 
-func newAtomicWriter(syncWrites bool) *atomicWriter <span class="cov8" title="1">{
+func newAtomicWriter(fsys fileSystem, syncWrites bool) *atomicWriter <span class="cov8" title="1">{
         // Note: If we decide to ask the host system for the disk sector size,
         // we can use the go `init` function for that and keep this constructor
         // cleaner, without the need to return an error and also, without the
         // need to query the os multiple times.
         diskSectorSize := defaultDiskSectorSize
         return &amp;atomicWriter{
+                fs:             fsys,
                 syncWrites:     syncWrites,
                 diskSectorSize: diskSectorSize,
                 perm:           defaultPermissions,
@@ -918,13 +1037,12 @@ func (w *atomicWriter) flag(excl bool) int <span class="cov8" title="1">{
         <span class="cov8" title="1">return flag</span>
 }
 
-func (w *atomicWriter) WriteFile(path string, data []byte, excl bool) error <span class="cov8" title="1">{
-        var err error
+func (w *atomicWriter) WriteFile(path string, data []byte, excl bool) (err error) <span class="cov8" title="1">{
         defer func() </span><span class="cov8" title="1">{
                 // Sync the parent directory for more durability guarantees. See:
                 // - https://lwn.net/Articles/457667/#:~:text=When%20should%20you%20Fsync
                 if err == nil &amp;&amp; w.syncWrites </span><span class="cov8" title="1">{
-                        _ = syncFile(filepath.Dir(path))
+                        err = syncFile(w.fs, filepath.Dir(path))
                 }</span>
         }()
 
@@ -944,7 +1062,7 @@ func (w *atomicWriter) WriteFile(path string, data []byte, excl bool) error <spa
 
         // w.writeFile will sync, if configured to do so.
         err = w._writeFile(tmpPath, data, excl)
-        if err != nil </span><span class="cov0" title="0">{
+        if err != nil </span><span class="cov8" title="1">{
                 return fmt.Errorf("write: %w", err)
         }</span>
 
@@ -958,72 +1076,101 @@ func (w *atomicWriter) WriteFile(path string, data []byte, excl bool) error <spa
 // can leave the file in a partially written state.
 func (w *atomicWriter) _writeFile(name string, data []byte, excl bool) error <span class="cov8" title="1">{
         // Adapted from `os.WriteFile()`
-        f, err := os.OpenFile(name, w.flag(excl), w.perm)
+        f, err := w.fs.OpenFile(name, w.flag(excl), w.perm)
         if err != nil </span><span class="cov8" title="1">{
                 return err
         }</span>
-        <span class="cov8" title="1">_, err = f.Write(data)
-        if err1 := f.Close(); err1 != nil &amp;&amp; err == nil </span><span class="cov0" title="0">{
+        <span class="cov8" title="1">_, err = f.(io.Writer).Write(data)
+        if err1 := f.Close(); err1 != nil &amp;&amp; err == nil </span><span class="cov8" title="1">{
                 err = err1
         }</span>
         <span class="cov8" title="1">return err</span>
 }
 
-func mkdirs(paths []string, perm os.FileMode) error <span class="cov8" title="1">{
+// Utilities
+
+func mkdirs(fs fileSystem, paths []string, perm os.FileMode) error <span class="cov8" title="1">{
         for _, path := range paths </span><span class="cov8" title="1">{
-                if err := os.MkdirAll(path, perm); err != nil </span><span class="cov8" title="1">{
+                if err := fs.MkdirAll(path, perm); err != nil </span><span class="cov8" title="1">{
                         return fmt.Errorf("MkdirAll: %w", err)
                 }</span>
         }
         <span class="cov8" title="1">return nil</span>
 }
 
-func countFiles(path string) (uint64, error) <span class="cov8" title="1">{
-        var count uint64
-        err := readDir(path, func(name string) (bool, error) </span><span class="cov8" title="1">{
-                count++
-                return true, nil
-        }</span>)
-        <span class="cov8" title="1">return count, err</span>
+func streamDir(fs fileSystem, dir string, start string, order int, fn func(filename string) (bool, error)) (bool, error) <span class="cov8" title="1">{
+        asc := order &gt; Desc
+        needFilter := len(start) != 0
+
+        filenames, err := readDir(fs, dir, order)
+        if err != nil </span><span class="cov8" title="1">{
+                return false, fmt.Errorf("readDir: %w", err)
+        }</span>
+
+        <span class="cov8" title="1">for _, name := range filenames </span><span class="cov8" title="1">{
+                if needFilter </span><span class="cov8" title="1">{
+                        if asc &amp;&amp; name &lt; start </span><span class="cov8" title="1">{
+                                continue</span> // still before the start
+                        }
+                        <span class="cov8" title="1">if !asc &amp;&amp; name &gt; start </span><span class="cov8" title="1">{
+                                continue</span> // still before the start (descending case)
+                        }
+                        <span class="cov8" title="1">needFilter = false</span> // boundary crossed -- stop filtering
+                }
+
+                <span class="cov8" title="1">keep, err := fn(name)
+                if err != nil </span><span class="cov8" title="1">{
+                        return false, fmt.Errorf("fn: %w", err)
+                }</span>
+                <span class="cov8" title="1">if !keep </span><span class="cov8" title="1">{
+                        return false, nil
+                }</span>
+        }
+
+        <span class="cov8" title="1">return true, nil</span>
 }
 
-func readDir(path string, fn func(name string) (bool, error)) (err error) <span class="cov8" title="1">{
-        var f *os.File
-        f, err = os.Open(path)
+func readDir(fsys fileSystem, dir string, order int) ([]string, error) <span class="cov8" title="1">{
+        names, err := readdirnames(fsys, dir)
         if err != nil </span><span class="cov8" title="1">{
-                return fmt.Errorf("open: %w", err)
+                return nil, fmt.Errorf("readdirnames: %w", err)
         }</span>
-        <span class="cov8" title="1">defer func() </span><span class="cov8" title="1">{
-                // Safely close the file and assign to the return value
-                if err1 := f.Close(); err1 != nil &amp;&amp; err == nil </span><span class="cov0" title="0">{
-                        err = err1
+
+        <span class="cov8" title="1">sort.Slice(names, func(i, j int) bool </span><span class="cov8" title="1">{
+                if order &gt; Desc </span><span class="cov8" title="1">{
+                        return names[i] &lt; names[j]
                 }</span>
-        }()
-        <span class="cov8" title="1">for </span><span class="cov8" title="1">{
-                var names []string
-                batchSize := 256
-                // Note: We may need to acquire a read lock (`DB.mu.RLock()`) both here
-                // and within DB.handlePathWithLock, as we already do. This ensures
-                // consistency when reading directory entries and accessing database records.
-                names, err = f.Readdirnames(batchSize)
-                if err != nil </span><span class="cov8" title="1">{
-                        // EOF or unreadable dir
-                        if errors.Is(err, io.EOF) </span><span class="cov8" title="1">{
-                                err = nil
-                        }</span>
-                        <span class="cov8" title="1">return err</span>
-                }
-                <span class="cov8" title="1">for _, name := range names </span><span class="cov8" title="1">{
-                        ok, err := fn(name)
-                        if err != nil </span><span class="cov8" title="1">{
-                                return fmt.Errorf("fn: %w", err)
-                        }</span>
-                        <span class="cov8" title="1">if !ok </span><span class="cov8" title="1">{
-                                // Stop Iteration
-                                return nil
-                        }</span>
-                }
-        }
+                <span class="cov8" title="1">return names[i] &gt; names[j]</span>
+        })
+
+        <span class="cov8" title="1">return names, nil</span>
+}
+
+func readdirnames(fsys fs.FS, name string) ([]string, error) <span class="cov8" title="1">{
+        f, err := fsys.Open(name)
+        if err != nil </span><span class="cov8" title="1">{
+                return nil, fmt.Errorf("open: %w", err)
+        }</span>
+        <span class="cov8" title="1">defer f.Close()
+
+        type dirReader interface{ Readdirnames(n int) ([]string, error) }
+        dir, _ := f.(dirReader)
+
+        return dir.Readdirnames(-1)</span>
+}
+
+// countRegularFiles walks the directory tree rooted at path and returns the
+// number of regular (non-directory) files it finds.
+func countRegularFiles(fsys fileSystem, path string) (uint64, error) <span class="cov8" title="1">{
+        var count uint64
+        err := fs.WalkDir(fsys, path, func(_ string, d fs.DirEntry, err error) error </span><span class="cov8" title="1">{
+                if d != nil &amp;&amp; d.Type().IsRegular() </span><span class="cov8" title="1">{
+                        count++
+                }</span>
+                // propagate I/O or permission errors
+                <span class="cov8" title="1">return err</span>
+        })
+        <span class="cov8" title="1">return count, err</span>
 }
 
 // Helpers
@@ -1039,13 +1186,17 @@ func makeTempPath(path string) string <span class="cov8" title="1">{
         return tmpPath
 }</span>
 
-func syncFile(path string) error <span class="cov8" title="1">{
-        f, err := os.Open(path)
-        if err != nil </span><span class="cov0" title="0">{
+func syncFile(fsys fileSystem, path string) error <span class="cov8" title="1">{
+        f, err := fsys.Open(path)
+        if err != nil </span><span class="cov8" title="1">{
                 return fmt.Errorf("open: %w", err)
         }</span>
-        <span class="cov8" title="1">err = f.Sync()
-        if err1 := f.Close(); err1 != nil &amp;&amp; err == nil </span><span class="cov0" title="0">{
+
+        <span class="cov8" title="1">type syncer interface{ Sync() error }
+        ff := f.(syncer)
+
+        err = ff.Sync()
+        if err1 := f.Close(); err1 != nil &amp;&amp; err == nil </span><span class="cov8" title="1">{
                 err = err1
         }</span>
         <span class="cov8" title="1">return err</span>
@@ -1053,7 +1204,6 @@ func syncFile(path string) error <span class="cov8" title="1">{
 </pre>
 		
 		<pre class="file" id="file3" style="display: none">//go:build !windows
-// +build !windows
 
 package sdb
 
@@ -1071,57 +1221,70 @@ func renameFile(oldpath, newpath string) error <span class="cov8" title="1">{
 
 import (
         "fmt"
+        "io/fs"
         "os"
         "path/filepath"
 )
 
 func initializeDatabase(db *DB) error <span class="cov8" title="1">{
+        db.metadataStore = newMetadataStore(db.fs, db.path)
+
         // Check if the database already exists
-        fi, err := os.Stat(db.path)
-        if err != nil &amp;&amp; !os.IsNotExist(err) </span><span class="cov0" title="0">{
+        fi, err := fs.Stat(db.fs, db.path)
+        if err != nil &amp;&amp; !os.IsNotExist(err) </span><span class="cov8" title="1">{
                 return fmt.Errorf("stat path: %w", err)
         }</span>
 
         <span class="cov8" title="1">if os.IsNotExist(err) </span><span class="cov8" title="1">{
                 return createDatabaseStorage(db)
-        }</span> else<span class="cov8" title="1"> {
-                // Check permissions
-                if !fi.IsDir() </span><span class="cov8" title="1">{
-                        return fmt.Errorf("path is not a directory")
-                }</span> else<span class="cov8" title="1"> if fi.Mode().Perm()&amp;0700 != 0700 </span><span class="cov8" title="1">{
-                        return fmt.Errorf("path permissions are not 0700")
-                }</span>
-        }
-
-        // Load the metadata
-        <span class="cov8" title="1">db.metadata = metadata{}
-        err = db.metadata.Load(db.path)
-        if err != nil </span><span class="cov8" title="1">{
-                return fmt.Errorf("load metadata: %w", err)
         }</span>
 
-        // Check the DB consistency and possibly recover from a corrupted
-        // state
-        <span class="cov8" title="1">return sanityCheck(db)</span>
+        // Check permissions (validate DB folder)
+        <span class="cov8" title="1">if !fi.IsDir() </span><span class="cov8" title="1">{
+                return fmt.Errorf("path is not a directory")
+        }</span> else<span class="cov8" title="1"> if fi.Mode().Perm()&amp;0700 != 0700 </span><span class="cov8" title="1">{
+                return fmt.Errorf("path permissions are not 0700")
+        }</span>
+
+        <span class="cov8" title="1">return loadDatabase(db)</span>
 }
 
 func createDatabaseStorage(db *DB) error <span class="cov8" title="1">{
         paths := []string{
                 db.path,
                 filepath.Join(db.path, dataDirectory),
+                filepath.Join(db.path, dataDirectory, sentinelDir),
                 filepath.Join(db.path, metadataDirectory),
         }
 
-        if err := mkdirs(paths, defaultDirPermissions); err != nil </span><span class="cov8" title="1">{
+        if err := mkdirs(db.fs, paths, defaultDirPermissions); err != nil </span><span class="cov8" title="1">{
                 return fmt.Errorf("create directories: %w", err)
         }</span>
 
         // Sync the database
         <span class="cov8" title="1">err := db.Sync()
-        if err != nil </span><span class="cov0" title="0">{
+        if err != nil </span><span class="cov8" title="1">{
                 return fmt.Errorf("sync: %w", err)
         }</span>
         <span class="cov8" title="1">return nil</span>
+}
+
+func loadDatabase(db *DB) error <span class="cov8" title="1">{
+        // Load the metadata
+        meta, err := db.metadataStore.Load()
+        if err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("load metadata: %w", err)
+        }</span>
+        <span class="cov8" title="1">db.metadata = meta
+
+        // Load the shards
+        if err = db.loadShards(); err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("load shards: %w", err)
+        }</span>
+
+        // Check the DB consistency and possibly recover from a corrupted
+        // state
+        <span class="cov8" title="1">return sanityCheck(db)</span>
 }
 
 // Check version, totalBuckets and the generations. Recover from a corrupted
@@ -1139,6 +1302,10 @@ func sanityCheck(db *DB) error <span class="cov8" title="1">{
 </pre>
 		
 		<pre class="file" id="file5" style="display: none">package internal
+
+import (
+        "sync/atomic"
+)
 
 // TKey is the key type used by the cache.
 type TKey = string
@@ -1164,8 +1331,8 @@ type Cache[TValue any] interface {
 // concurrency control.
 type DefaultCache[TValue any] struct {
         cache  Cache[TValue]
-        hits   int
-        misses int
+        hits   atomic.Int64 // Atomic, since it's mutated by DefaultCache.Get.
+        misses atomic.Int64
 }
 
 // Assert DefaultCache implements Cache
@@ -1199,10 +1366,10 @@ func newCacheWithBase[TValue any](c Cache[TValue]) *DefaultCache[TValue] <span c
 func (c *DefaultCache[TValue]) Get(key TKey) (TValue, bool) <span class="cov8" title="1">{
         v, ok := c.cache.Get(key)
         if !ok </span><span class="cov8" title="1">{
-                c.misses++
+                c.misses.Add(1)
                 return v, false
         }</span>
-        <span class="cov8" title="1">c.hits++
+        <span class="cov8" title="1">c.hits.Add(1)
         return v, true</span>
 }
 
@@ -1216,16 +1383,16 @@ func (c *DefaultCache[TValue]) Delete(key TKey) <span class="cov8" title="1">{ c
 
 // Hits returns the number of cache hits (i.e. the number of Get calls that
 // found the value in the cache).
-func (c *DefaultCache[TValue]) Hits() int <span class="cov8" title="1">{ return c.hits }</span>
+func (c *DefaultCache[TValue]) Hits() int <span class="cov8" title="1">{ return int(c.hits.Load()) }</span>
 
 // Misses returns the number of cache misses (i.e. the number of Get calls that
 // did not find the value in the cache).
-func (c *DefaultCache[TValue]) Misses() int <span class="cov8" title="1">{ return c.misses }</span>
+func (c *DefaultCache[TValue]) Misses() int <span class="cov8" title="1">{ return int(c.misses.Load()) }</span>
 
 // ResetRatio resets the ratio of hits to misses.
 func (c *DefaultCache[TValue]) ResetRatio() <span class="cov8" title="1">{
-        c.misses = 0
-        c.hits = 0
+        c.misses.Store(0)
+        c.hits.Store(0)
 }</span>
 
 // Unbounded Cache
@@ -1327,12 +1494,12 @@ import (
         "bytes"
         "encoding/gob"
         "fmt"
-        "os"
+        "io/fs"
         "path/filepath"
 )
 
 type metadata struct {
-        Version      uint64
+        Version      string
         TotalEntries uint64
         Generation   uint64
         Checkpoint   uint64
@@ -1347,58 +1514,77 @@ func makeMetadata() metadata <span class="cov8" title="1">{
         }
 }</span>
 
-func (*metadata) FilePath() string <span class="cov8" title="1">{
-        return filepath.Join(metadataDirectory, "meta.gob")
-}</span>
-
 func (m *metadata) Validate() error <span class="cov8" title="1">{
         if m.Version != version </span><span class="cov8" title="1">{
-                return fmt.Errorf("version mismatch: expected %d, got %d",
+                return fmt.Errorf("version mismatch: expected %s, got %s",
                         version, m.Version)
         }</span>
         <span class="cov8" title="1">return nil</span>
 }
 
-func (m *metadata) Load(path string) error <span class="cov8" title="1">{
-        data, err := os.ReadFile(filepath.Join(path, m.FilePath()))
+type metadataStore struct {
+        fs        fileSystem
+        root      string // absolute path to DB root
+        writer    *atomicWriter
+        marshalFn func(v any) ([]byte, error)
+}
+
+func newMetadataStore(fsys fileSystem, root string) *metadataStore <span class="cov8" title="1">{
+        return &amp;metadataStore{
+                fs:        fsys,
+                root:      root,
+                writer:    newAtomicWriter(fsys, false),
+                marshalFn: gobEncode,
+        }
+}</span>
+
+func (s *metadataStore) FilePath() string <span class="cov8" title="1">{
+        return filepath.Join(s.root, metadataDirectory, metadataFilename)
+}</span>
+
+func (s *metadataStore) Load() (metadata, error) <span class="cov8" title="1">{
+        var m metadata
+        data, err := fs.ReadFile(s.fs, s.FilePath())
         if err != nil </span><span class="cov8" title="1">{
-                return fmt.Errorf("read file: %w", err)
+                return m, fmt.Errorf("read file: %w", err)
         }</span>
-        <span class="cov8" title="1">return m.Decode(data)</span>
+        <span class="cov8" title="1">return s.unmarshal(data)</span>
 }
 
-func (m *metadata) Save(path string) error <span class="cov8" title="1">{
-        data, err := m.Encode()
-        if err != nil </span><span class="cov0" title="0">{
-                return fmt.Errorf("encode metadata: %w", err)
+func (s *metadataStore) Save(m metadata) error <span class="cov8" title="1">{
+        data, err := s.marshal(m)
+        if err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("marshal metadata: %w", err)
         }</span>
-        <span class="cov8" title="1">w := newAtomicWriter(false)
-        return w.WriteFile(
-                filepath.Join(path, m.FilePath()),
-                data,
-                false,
-        )</span>
+        <span class="cov8" title="1">return s.writer.WriteFile(s.FilePath(), data, false)</span>
 }
 
-func (m *metadata) Encode() ([]byte, error) <span class="cov8" title="1">{
+func (s *metadataStore) marshal(m metadata) ([]byte, error) <span class="cov8" title="1">{
+        return s.marshalFn(m)
+}</span>
+
+func gobEncode(v any) ([]byte, error) <span class="cov8" title="1">{
         var buf bytes.Buffer
         enc := gob.NewEncoder(&amp;buf)
-        err := enc.Encode(m)
-        if err != nil </span><span class="cov0" title="0">{
-                return nil, fmt.Errorf("encode gob: %w", err)
-        }</span>
-        <span class="cov8" title="1">return buf.Bytes(), nil</span>
-}
+        err := enc.Encode(v)
+        return buf.Bytes(), err
+}</span>
 
-func (m *metadata) Decode(data []byte) error <span class="cov8" title="1">{
+func (s *metadataStore) unmarshal(data []byte) (metadata, error) <span class="cov8" title="1">{
         dec := gob.NewDecoder(bytes.NewReader(data))
-        return dec.Decode(m)
+        var m metadata
+        err := dec.Decode(&amp;m)
+        return m, err
 }</span>
 </pre>
 		
 		<pre class="file" id="file7" style="display: none">package sdb
 
-import "github.com/lucmq/go-shelve/sdb/internal"
+import (
+        "time"
+
+        "github.com/lucmq/go-shelve/sdb/internal"
+)
 
 // Option is passed to the Open function to create a customized DB.
 type Option func(*DB)
@@ -1417,6 +1603,36 @@ func WithCacheSize(size int64) Option <span class="cov8" title="1">{
 func WithSynchronousWrites(sync bool) Option <span class="cov8" title="1">{
         return func(db *DB) </span><span class="cov8" title="1">{
                 db.syncWrites = sync
+        }</span>
+}
+
+// withMaxFilesPerShard returns an Option that limits how many regular data
+// files may reside in a single shard directory before SDB triggers a split.
+//
+// Currently, it is intended for tests: using a very small threshold speeds up
+// exercises that need to observe shard-splitting behaviour.
+func withMaxFilesPerShard(maxFilesPerShard int64) Option <span class="cov8" title="1">{
+        return func(db *DB) </span><span class="cov8" title="1">{
+                db.maxFilesPerShard = maxFilesPerShard
+        }</span>
+}
+
+// withSyncInterval returns an Option that overrides the background metadata
+// sync interval. Some tests shorten the default (one minute) to stress
+// time-dependent logic.
+func withSyncInterval(d time.Duration) Option <span class="cov8" title="1">{
+        return func(db *DB) </span><span class="cov8" title="1">{
+                db.syncInterval = d
+        }</span>
+}
+
+// withFileSystem returns an Option that injects a custom fileSystem
+// implementation (e.g. an in-memory or fault-injecting mock). Production code
+// normally relies on the default os-backed implementation; tests can supply a
+// mock to avoid touching the real disk or to verify error-handling paths.
+func withFileSystem(fsys fileSystem) Option <span class="cov8" title="1">{
+        return func(db *DB) </span><span class="cov8" title="1">{
+                db.fs = fsys
         }</span>
 }
 </pre>
@@ -1442,28 +1658,153 @@ func recoverDatabase(db *DB) error <span class="cov8" title="1">{
         // files in the data folder and updating the metadata.
         dataRoot := filepath.Join(db.path, dataDirectory)
 
-        totalItems, err := countItems(dataRoot)
-        if err != nil </span><span class="cov0" title="0">{
+        totalItems, err := countItems(db.fs, dataRoot)
+        if err != nil </span><span class="cov8" title="1">{
                 return fmt.Errorf("count items: %w", err)
         }</span>
 
         <span class="cov8" title="1">db.metadata.TotalEntries = totalItems
         db.metadata.Checkpoint = db.metadata.Generation
 
-        err = db.metadata.Save(db.path)
-        if err != nil </span><span class="cov0" title="0">{
-                return fmt.Errorf("sync metadata: %w", err)
-        }</span>
-        <span class="cov8" title="1">return nil</span>
+        return db.metadataStore.Save(db.metadata)</span>
 }
 
-func countItems(path string) (uint64, error) <span class="cov8" title="1">{
+func countItems(fsys fileSystem, path string) (uint64, error) <span class="cov8" title="1">{
         // Each database record is represented by a regular file.
-        return countFiles(path)
+        return countRegularFiles(fsys, path)
 }</span>
 </pre>
 		
-		<pre class="file" id="file9" style="display: none">package shelve
+		<pre class="file" id="file9" style="display: none">package sdb
+
+import (
+        "fmt"
+        "os"
+        "path/filepath"
+        "sort"
+)
+
+const (
+        // This limit is arbitrary and chosen to balance between:
+        // - the cost of creating many directories
+        // - the cost of walking a large number of files
+        defaultMaxFilesPerShard = 10_000
+
+        // The sentinelDir is a special directory that is guaranteed to have a
+        // higher name than any other directory. It is created by the db and is
+        // used to simplify the logic of sharding.
+        sentinelDir = "_"
+)
+
+type shard struct {
+        maxKey string // upper bound, inclusive
+        count  uint32
+}
+
+// shardForKey returns the index whose *upper* bound &gt;= encStart.
+func (db *DB) shardForKey(enc string) int <span class="cov8" title="1">{
+        return sort.Search(len(db.shards), func(j int) bool </span><span class="cov8" title="1">{ return enc &lt;= db.shards[j].maxKey }</span>)
+}
+
+func (db *DB) shardPath(i int) string <span class="cov8" title="1">{
+        return filepath.Join(db.path, dataDirectory, db.shards[i].maxKey)
+}</span>
+
+func (db *DB) loadShards() error <span class="cov8" title="1">{
+        names, err := readdirnames(db.fs, filepath.Join(db.path, dataDirectory))
+        if err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("read data dir: %w", err)
+        }</span>
+        <span class="cov8" title="1">sort.Slice(names, func(i, j int) bool </span><span class="cov8" title="1">{ return names[i] &lt; names[j] }</span>)
+
+        <span class="cov8" title="1">db.shards = make([]shard, len(names))
+        for i, name := range names </span><span class="cov8" title="1">{
+                shardEntries, err := readdirnames(
+                        db.fs,
+                        filepath.Join(db.path, dataDirectory, name),
+                )
+                if err != nil </span><span class="cov8" title="1">{
+                        return fmt.Errorf("read shard dir: %w", err)
+                }</span>
+
+                <span class="cov8" title="1">db.shards[i] = shard{
+                        maxKey: name,
+                        count:  uint32(len(shardEntries)),
+                }</span>
+        }
+        <span class="cov8" title="1">return nil</span>
+}
+
+// splitShard splits shard `idx` in two. It moves the _lower_ half of shard
+// `idx` into a freshly-created directory whose name is the *highest* key that
+// stays inside that new shard (`names[mid-1]`). The original directory keeps
+// the upper half unchanged.
+func (db *DB) splitShard(idx int) error <span class="cov8" title="1">{
+        // 1. Enumerate &amp; sort entries in the *old* directory.
+        oldPath := db.shardPath(idx)
+
+        files, err := readdirnames(db.fs, oldPath)
+        if err != nil </span><span class="cov8" title="1">{
+                return fmt.Errorf("read shard dir: %w", err)
+        }</span>
+        <span class="cov8" title="1">sort.Slice(files, func(i, j int) bool </span><span class="cov8" title="1">{ return files[i] &lt; files[j] }</span>)
+
+        <span class="cov8" title="1">mid := len(files) / 2
+        lowerHalf := files[:mid]
+        newLowMax := files[mid-1]
+        newPath := filepath.Join(db.path, dataDirectory, newLowMax)
+
+        // 2. Create the new directory and move the lower-half files into it.
+        if err = db.fs.MkdirAll(newPath, defaultDirPermissions); err != nil &amp;&amp; !os.IsExist(err) </span><span class="cov8" title="1">{
+                return fmt.Errorf("mkdir: %w", err)
+        }</span>
+        <span class="cov8" title="1">for _, e := range lowerHalf </span><span class="cov8" title="1">{
+                if err = db.fs.Rename(
+                        filepath.Join(oldPath, e),
+                        filepath.Join(newPath, e),
+                ); err != nil </span><span class="cov8" title="1">{
+                        return fmt.Errorf("rename: %w", err)
+                }</span>
+        }
+
+        // 3. Update the in-memory shard slice.
+        <span class="cov8" title="1">updateSplitShards(db, idx, files)
+
+        // 4. Sync the parent directory.
+        if db.syncWrites </span><span class="cov8" title="1">{
+                // Sync the parent directory for more durability guarantees. See:
+                // - https://lwn.net/Articles/457667/#:~:text=When%20should%20you%20Fsync
+                _ = syncFile(db.fs, newPath)
+        }</span>
+
+        <span class="cov8" title="1">return nil</span>
+}
+
+// updateSplitShards updates the in-memory shard slice after a shard has been
+// split: it inserts a new shard in the middle, and updates the two Counts so
+// that the next split will happen at the correct boundary.
+//
+// The files argument must be sorted by file name.
+func updateSplitShards(db *DB, idx int, files []string) <span class="cov8" title="1">{
+        mid := len(files) / 2
+
+        lowerHalf := files[:mid]
+        upperHalf := files[mid:]
+        newLowMax := files[mid-1]
+
+        // make room for one more element (shift right)
+        db.shards = append(db.shards, shard{})
+        copy(db.shards[idx+1:], db.shards[idx:])
+
+        // fill the freshly-created slot
+        db.shards[idx] = shard{maxKey: newLowMax, count: uint32(len(lowerHalf))}
+
+        // fix the old shard’s count (it’s now the *upper* shard)
+        db.shards[idx+1].count = uint32(len(upperHalf))
+}</span>
+</pre>
+		
+		<pre class="file" id="file10" style="display: none">package shelve
 
 import (
         "bytes"
@@ -1698,7 +2039,7 @@ func decodeFixedByteArray(data []byte, out any) error <span class="cov8" title="
 }
 </pre>
 		
-		<pre class="file" id="file10" style="display: none">// Package shelve provides a persistent, map-like object called Shelf. It lets you
+		<pre class="file" id="file11" style="display: none">// Package shelve provides a persistent, map-like object called Shelf. It lets you
 // store and retrieve Go objects directly, with the serialization and storage handled
 // automatically by the Shelf. Additionally, you can customize the underlying
 // key-value storage and serialization codec to better suit your application's needs.
@@ -1942,7 +2283,7 @@ func (s *Shelf[K, V]) Delete(key K) error <span class="cov8" title="1">{
 // in the Shelf.
 //
 // The n parameter specifies the maximum number of items to iterate over. If n
-// is -1 or less, all items will be iterated.
+// is All (-1) or less, all items will be iterated.
 //
 // The step parameter specifies the number of items to skip between each
 // iteration. A negative value for step will cause the iteration to occur in
@@ -1952,8 +2293,8 @@ func (s *Shelf[K, V]) Delete(key K) error <span class="cov8" title="1">{
 // not be sorted. Some database implementations may ignore the start parameter
 // or not support iteration in reverse order.
 //
-// The default database used with Shelf (sdb.DB) does not yield items in any
-// particular order and ignores the start parameter.
+// The default Shelf database (sdb.DB) yields items in deterministic lexical
+// order and honours the start key.
 func (s *Shelf[K, V]) Items(start *K, n, step int, fn Yield[K, V]) error <span class="cov8" title="1">{
         dbFn := func(k, v []byte) (bool, error) </span><span class="cov8" title="1">{
                 var key K
