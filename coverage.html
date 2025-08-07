@@ -810,7 +810,7 @@ func (db *DB) Items(start []byte, order int, fn Yield) error <span class="cov8" 
         <span class="cov8" title="1">return nil</span>
 }
 
-func handleFileWithLock(db *DB, dir string, name string, fn Yield) (bool, error) <span class="cov8" title="1">{
+func handleFileWithLock(db *DB, dir, name string, fn Yield) (bool, error) <span class="cov8" title="1">{
         key, err := decodeKey(name)
         if err != nil </span><span class="cov8" title="1">{
                 return false, fmt.Errorf("decode key: %w", err)
@@ -972,31 +972,31 @@ type osFS struct{}
 // Compile-time interface check.
 var _ fileSystem = (*osFS)(nil)
 
-func (fs *osFS) Open(name string) (fs.File, error) <span class="cov8" title="1">{
+func (*osFS) Open(name string) (fs.File, error) <span class="cov8" title="1">{
         return os.Open(name)
 }</span>
 
-func (fs *osFS) OpenFile(name string, flag int, perm fs.FileMode) (fs.File, error) <span class="cov8" title="1">{
+func (*osFS) OpenFile(name string, flag int, perm fs.FileMode) (fs.File, error) <span class="cov8" title="1">{
         return os.OpenFile(name, flag, perm)
 }</span>
 
-func (fs *osFS) Stat(name string) (fs.FileInfo, error) <span class="cov8" title="1">{
+func (*osFS) Stat(name string) (fs.FileInfo, error) <span class="cov8" title="1">{
         return os.Stat(name)
 }</span>
 
-func (fs *osFS) ReadFile(name string) ([]byte, error) <span class="cov8" title="1">{
+func (*osFS) ReadFile(name string) ([]byte, error) <span class="cov8" title="1">{
         return os.ReadFile(name)
 }</span>
 
-func (fs *osFS) Remove(name string) error <span class="cov8" title="1">{
+func (*osFS) Remove(name string) error <span class="cov8" title="1">{
         return os.Remove(name)
 }</span>
 
-func (fs *osFS) Rename(oldpath, newpath string) error <span class="cov8" title="1">{
+func (*osFS) Rename(oldpath, newpath string) error <span class="cov8" title="1">{
         return renameFile(oldpath, newpath)
 }</span>
 
-func (fs *osFS) MkdirAll(path string, perm fs.FileMode) error <span class="cov8" title="1">{
+func (*osFS) MkdirAll(path string, perm fs.FileMode) error <span class="cov8" title="1">{
         return os.MkdirAll(path, perm)
 }</span>
 
@@ -1098,9 +1098,9 @@ func mkdirs(fs fileSystem, paths []string, perm os.FileMode) error <span class="
         <span class="cov8" title="1">return nil</span>
 }
 
-func streamDir(fs fileSystem, dir string, start string, order int, fn func(filename string) (bool, error)) (bool, error) <span class="cov8" title="1">{
+func streamDir(fs fileSystem, dir, start string, order int, fn func(filename string) (bool, error)) (bool, error) <span class="cov8" title="1">{
         asc := order &gt; Desc
-        needFilter := len(start) != 0
+        needFilter := start != ""
 
         filenames, err := readDir(fs, dir, order)
         if err != nil </span><span class="cov8" title="1">{
@@ -1570,7 +1570,7 @@ func gobEncode(v any) ([]byte, error) <span class="cov8" title="1">{
         return buf.Bytes(), err
 }</span>
 
-func (s *metadataStore) unmarshal(data []byte) (metadata, error) <span class="cov8" title="1">{
+func (*metadataStore) unmarshal(data []byte) (metadata, error) <span class="cov8" title="1">{
         dec := gob.NewDecoder(bytes.NewReader(data))
         var m metadata
         err := dec.Decode(&amp;m)
